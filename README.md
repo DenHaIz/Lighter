@@ -4,7 +4,7 @@
 
 Windows startup manager in one small `.exe`.
 
-**[Download](../../releases/latest)** · Windows 10/11, Server 2016+ · no installation
+**[Download](../../releases/latest)** · Windows 10/11, Server 2016+ · no installation, run as administrator
 
 - See everything that starts with Windows: registry, Startup folder, Task Scheduler, services — and places Task Manager does not show (Winlogon, IFEO, Active Setup, BootExecute, AppInit_DLLs)
 - For every user of the PC, not only the one running Lighter; filter by user
@@ -20,7 +20,7 @@ Build from source: run `build.cmd` (no SDK needed). Developer notes: [HANDOFF.md
 
 Менеджер автозагрузки Windows в одном небольшом `.exe`.
 
-**[Скачать](../../releases/latest)** · Windows 10/11, Server 2016+ · без установки
+**[Скачать](../../releases/latest)** · Windows 10/11, Server 2016+ · без установки, запуск от администратора
 
 - Показывает всё, что запускается вместе с Windows: реестр, папку «Автозагрузка», планировщик, службы — и места, которых нет в Диспетчере задач (Winlogon, IFEO, Active Setup, BootExecute, AppInit_DLLs)
 - У всех пользователей ПК, а не только у того, кто запустил программу; фильтр по пользователю
