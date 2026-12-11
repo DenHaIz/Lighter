@@ -3,7 +3,7 @@ using System.Collections.Generic;
 
 namespace Lighter
 {
-    enum SourceKind { Registry, StartupFolder, Task, Service }
+    enum SourceKind { Registry, StartupFolder, Task, Service, Packaged }
 
     /// <summary>Registry places beyond Run/RunOnce (see <see cref="ExtraLocations"/>).</summary>
     enum Special { None, Winlogon, Ifeo, ActiveSetup, BootExecute, AppInit }
@@ -58,6 +58,14 @@ namespace Lighter
         public bool Delayed;
         public bool? Running;
         public string Account = "";  // account a service runs as
+        public bool PerUser;         // per-user service template (one instance per logged-on user)
+
+        // Packaged app (MSIX) startup task
+        public string PackageFamily;
+        public string PackageFullName;
+        public string PackagePublisher; // publisher of the package (from its manifest), when the exe itself is not signed
+        public string TaskId;
+        public int PackageState;
 
         // State and location are built on demand so they follow the current UI language.
         public string StateText
@@ -68,6 +76,8 @@ namespace Lighter
                     return !Enabled ? L.T("Отключена", "Disabled")
                         : Delayed ? L.T("Автоматически (отложенный)", "Automatic (delayed)") : L.T("Автоматически", "Automatic");
                 if (Once) return L.T("Однократно", "Run once");
+                if (Kind == SourceKind.Packaged && !CanToggle)
+                    return Enabled ? L.T("Включено политикой", "Enabled by policy") : L.T("Отключено политикой", "Disabled by policy");
                 return Enabled ? L.T("Включено", "Enabled") : L.T("Отключено", "Disabled");
             }
         }
@@ -85,10 +95,13 @@ namespace Lighter
                             : L.T("Папка автозагрузки", "Startup folder");
                     case SourceKind.Task:
                         return L.T("Планировщик: ", "Scheduler: ") + TaskFolder + " · " + TriggerText(Triggers);
+                    case SourceKind.Packaged:
+                        return L.T("Приложение (MSIX): ", "App package (MSIX): ") + PackageFamily;
                     default:
                         string state = !Running.HasValue ? ""
                             : " · " + (Running.Value ? L.T("работает", "running") : L.T("остановлена", "stopped"));
-                        return L.T("Служба: ", "Service: ") + ServiceName + state;
+                        return L.T("Служба: ", "Service: ") + ServiceName
+                            + (PerUser ? L.T(" · для каждого пользователя", " · per user") : "") + state;
                 }
             }
         }
@@ -115,6 +128,28 @@ namespace Lighter
                 if (Kind == SourceKind.Task) return RunAs;
                 if (Kind == SourceKind.Service) return Account;
                 return User != null ? User.Name : L.T("Для всех", "Everyone");
+            }
+        }
+
+        /// <summary>Marks machine-wide entries in <see cref="UserKey"/>; never a real account name.</summary>
+        public const string EveryoneKey = "\u0001everyone";
+
+        /// <summary>
+        /// <see cref="UserName"/> for the user filter, the same in every UI language ("Для всех" and "Everyone"
+        /// are both <see cref="EveryoneKey"/>).
+        /// </summary>
+        public string UserKey
+        {
+            get { return Kind != SourceKind.Task && Kind != SourceKind.Service && User == null ? EveryoneKey : UserName; }
+        }
+
+        /// <summary>Identifies the same entry across a refresh (which builds new objects), e.g. to keep the selection.</summary>
+        public string Key
+        {
+            get
+            {
+                return string.Join("|", (int)Kind, (int)Special, User != null ? User.Sid : "", Wow32 ? "32" : "",
+                    RegPath, ApprovedName, FilePath, TaskPath, ServiceName, PackageFamily, TaskId, Name);
             }
         }
 
@@ -193,6 +228,9 @@ namespace Lighter
                 case SourceKind.Service:
                     ServiceSource.SetEnabled(it, enabled);
                     break;
+                case SourceKind.Packaged:
+                    PackagedAppSource.SetEnabled(it, enabled);
+                    break;
             }
         }
 
@@ -204,6 +242,9 @@ namespace Lighter
                 case SourceKind.Registry: return it.Special != Special.None ? ExtraLocations.Delete(it) : RegistryRunSource.Delete(it);
                 case SourceKind.StartupFolder: return StartupFolderSource.Delete(it);
                 case SourceKind.Task: return TaskSchedulerSource.Delete(it);
+                case SourceKind.Packaged:
+                    throw new InvalidOperationException(L.T("Автозапуск приложения из пакета нельзя удалить — только отключить или удалить само приложение.",
+                        "A packaged app's startup task cannot be deleted, only disabled (or the app uninstalled)."));
                 default: throw new InvalidOperationException(L.T("Службы не удаляются — их можно только отключить.", "Services are not deleted, only disabled."));
             }
         }

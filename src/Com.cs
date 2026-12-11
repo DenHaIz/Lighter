@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 
 namespace Lighter
@@ -18,17 +19,32 @@ namespace Lighter
 
         public static object Get(object o, string name, params object[] args)
         {
-            return o.GetType().InvokeMember(name, BindingFlags.GetProperty, null, o, args);
+            return Invoke(o, name, BindingFlags.GetProperty, args);
         }
 
         public static void Set(object o, string name, object value)
         {
-            o.GetType().InvokeMember(name, BindingFlags.SetProperty, null, o, new[] { value });
+            Invoke(o, name, BindingFlags.SetProperty, new[] { value });
         }
 
         public static object Call(object o, string name, params object[] args)
         {
-            return o.GetType().InvokeMember(name, BindingFlags.InvokeMethod, null, o, args);
+            return Invoke(o, name, BindingFlags.InvokeMethod, args);
+        }
+
+        /// <summary>
+        /// InvokeMember wraps every COM error in TargetInvocationException ("Exception has been thrown by the
+        /// target of an invocation"): rethrow the real one, e.g. "Access is denied".
+        /// </summary>
+        static object Invoke(object o, string name, BindingFlags flags, object[] args)
+        {
+            try { return o.GetType().InvokeMember(name, flags, null, o, args); }
+            catch (TargetInvocationException e)
+            {
+                if (e.InnerException == null) throw;
+                ExceptionDispatchInfo.Capture(e.InnerException).Throw();
+                throw;
+            }
         }
 
         /// <summary>Items of a 1-based COM collection (Count / Item).</summary>

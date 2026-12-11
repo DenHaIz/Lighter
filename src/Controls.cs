@@ -821,17 +821,22 @@ namespace Lighter
             Text = text;
             this.kind = kind;
             int w = Math.Min(S(520), MeasureWidth(text, Font) + S(60));
-            Size = new Size(w, S(44));
+            // Long texts (error details) wrap onto more lines instead of being cut off, up to six lines.
+            int textH = TextDraw.MeasureText(text, Font, new Size(w - S(56), int.MaxValue), Wrapped).Height;
+            int h = Math.Max(S(44), Math.Min(textH, Font.Height * 6) + S(24));
+            Size = new Size(w, h);
             Left = bottomRight.X - w;
             targetTop = bottomRight.Y - Height;
+            var oldRegion = Region;
             using (var path = Theme.RoundRect(new RectangleF(0, 0, Width, Height), S(8)))
                 Region = new Region(path);
+            if (oldRegion != null) oldRegion.Dispose();
             if (!Visible) show.Set(0);
             Visible = true;
             BringToFront();
             show.To(1, 280);
             hideTimer.Stop();
-            hideTimer.Interval = kind == ToastKind.Error ? 6000 : 3500;
+            hideTimer.Interval = kind == ToastKind.Error ? Math.Min(15000, Math.Max(6000, text.Length * 60)) : 3500;
             hideTimer.Start();
             Invalidate();
         }
@@ -876,7 +881,10 @@ namespace Lighter
             Theme.FillRound(g, accent, new RectangleF(0, 0, S(4), Height), 0);
             string glyph = kind == ToastKind.Error ? "\uE783" : (kind == ToastKind.Success ? "\uE930" : "\uE946");
             DrawGlyph(g, glyph, new Rectangle(S(16), 0, S(18), Height), accent);
-            TextDraw.DrawText(g, Text, Font, new Rectangle(S(44), 0, Width - S(56), Height), fg, TextLeft);
+            TextDraw.DrawText(g, Text, Font, new Rectangle(S(44), S(12), Width - S(56), Height - S(24)), fg, Wrapped);
         }
+
+        const TextFormatFlags Wrapped = TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak |
+            TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix;
     }
 }

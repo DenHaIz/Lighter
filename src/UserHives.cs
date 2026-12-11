@@ -66,11 +66,25 @@ namespace Lighter
         /// </summary>
         public string ExpandPath(string path)
         {
+            if (string.IsNullOrEmpty(path) || path.IndexOf('%') < 0) return path ?? "";
             path = Replace(path, "%USERPROFILE%", Dir);
             path = Replace(path, "%APPDATA%", Path.Combine(Dir, @"AppData\Roaming"));
             path = Replace(path, "%LOCALAPPDATA%", Path.Combine(Dir, @"AppData\Local"));
-            path = Replace(path, "%USERNAME%", Name);
+            path = Replace(path, "%TEMP%", Path.Combine(Dir, @"AppData\Local\Temp"));
+            path = Replace(path, "%TMP%", Path.Combine(Dir, @"AppData\Local\Temp"));
+            if (path.IndexOf("%USERNAME%", StringComparison.OrdinalIgnoreCase) >= 0)
+                path = Replace(path, "%USERNAME%", AccountName);  // the folder can be "ivanov.CONTOSO" or "ivanov.000"
             return Environment.ExpandEnvironmentVariables(path);
+        }
+
+        /// <summary>The account name (without domain); the folder name if the SID cannot be resolved.</summary>
+        public string AccountName
+        {
+            get
+            {
+                string n = Accounts.Name(Sid);
+                return n.StartsWith("S-1-", StringComparison.Ordinal) ? Name : n;
+            }
         }
 
         static string Replace(string s, string token, string value)
@@ -155,25 +169,39 @@ namespace Lighter
             if (user == null)
                 return new HiveRoot(RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64), null,
                     "HKEY_LOCAL_MACHINE", null);
+            return OpenUser(user, user.Sid, "NTUSER.DAT", writable);
+        }
 
-            // One open hive per user at a time: the loaders run in parallel and a private hive
+        /// <summary>
+        /// The user's classes hive (HKCU\Software\Classes, file UsrClass.dat): HKEY_USERS\&lt;SID&gt;_Classes while
+        /// the user is logged on, otherwise loaded privately like <see cref="Open"/>.
+        /// </summary>
+        public static HiveRoot OpenClasses(UserProfile user, bool writable)
+        {
+            if (user == null) throw new ArgumentNullException("user");
+            return OpenUser(user, user.Sid + "_Classes", @"AppData\Local\Microsoft\Windows\UsrClass.dat", writable);
+        }
+
+        static HiveRoot OpenUser(UserProfile user, string keyName, string file, bool writable)
+        {
+            // One open hive per file at a time: the loaders run in parallel and a private hive
             // cannot be loaded twice.
             object gate;
             lock (Gates)
-                if (!Gates.TryGetValue(user.Sid, out gate)) Gates[user.Sid] = gate = new object();
+                if (!Gates.TryGetValue(keyName, out gate)) Gates[keyName] = gate = new object();
             Monitor.Enter(gate);
             RegistryKey users = null;
             try
             {
-                string name = @"HKEY_USERS\" + user.Sid;
+                string name = @"HKEY_USERS\" + keyName;
                 users = RegistryKey.OpenBaseKey(RegistryHive.Users, RegistryView.Registry64);
-                RegistryKey k = users.OpenSubKey(user.Sid, writable);
+                RegistryKey k = users.OpenSubKey(keyName, writable);
                 if (k != null) return new HiveRoot(k, users, name, gate);
                 users.Dispose();
                 users = null;
 
                 IntPtr h;
-                int rc = RegLoadAppKey(Path.Combine(user.Dir, "NTUSER.DAT"), out h, writable ? KEY_ALL_ACCESS : KEY_READ, 0, 0);
+                int rc = RegLoadAppKey(Path.Combine(user.Dir, file), out h, writable ? KEY_ALL_ACCESS : KEY_READ, 0, 0);
                 if (rc != 0) throw new Win32Exception(rc);
                 return new HiveRoot(RegistryKey.FromHandle(new SafeRegistryHandle(h, true)), null, name, gate);
             }

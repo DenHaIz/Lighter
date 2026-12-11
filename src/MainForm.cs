@@ -49,8 +49,13 @@ namespace Lighter
             Font = Theme.UiFont;
             AutoScaleMode = AutoScaleMode.None;
             StartPosition = FormStartPosition.CenterScreen;
-            ClientSize = new Size(S(1180), S(720));
-            MinimumSize = new Size(S(980), S(620));
+            // Never larger than the screen (1366×768, or 150 % scaling on a 1080p screen): the footer and
+            // toasts would end up under the taskbar.
+            var work = Screen.FromPoint(Cursor.Position).WorkingArea;
+            int frameW = SystemInformation.FrameBorderSize.Width * 2 + S(16);
+            int frameH = SystemInformation.CaptionHeight + SystemInformation.FrameBorderSize.Height * 2 + S(16);
+            MinimumSize = new Size(Math.Min(S(980), work.Width), Math.Min(S(620), work.Height));
+            ClientSize = new Size(Math.Min(S(1180), work.Width - frameW), Math.Min(S(720), work.Height - frameH));
             KeyPreview = true;
             DoubleBuffered = true;
             Icon = Logo.AppIcon;
@@ -62,14 +67,14 @@ namespace Lighter
             header.Height = S(60);
             header.Paint += PaintHeader;
             tabBar.Height = header.Height;
-            tabBar.AddTab("", "");
-            tabBar.AddTab("", "");
-            tabBar.AddTab("", "");
-            tabBar.AddTab("", "");
+            tabBar.AddTab("", "\uE7E8");
+            tabBar.AddTab("", "\uE787");
+            tabBar.AddTab("", "\uE90F");
+            tabBar.AddTab("", "\uE9D9");
             tabBar.SelectedIndexChanged += (s, e) => OnTabChanged();
-            themeSwitch = new Segmented(new[] { "", "" }, new[] { "", "" }, Theme.Current.IsDark ? 0 : 1);
+            themeSwitch = new Segmented(new[] { "", "" }, new[] { "\uE708", "\uE706" }, Theme.Current.IsDark ? 0 : 1);
             themeSwitch.SelectedIndexChanged += (s, e) => OnThemeChanged();
-            btnLang = new FlatButton("", "");
+            btnLang = new FlatButton("", "\uE774");
             btnLang.Click += (s, e) => OnLanguageClick();
             header.Controls.Add(tabBar);
             header.Controls.Add(btnLang);
@@ -84,14 +89,14 @@ namespace Lighter
             toolbar.Height = S(60);
             filter = new Segmented(new[] { "", "", "" }, new[] { "", "", "" }, FilterThirdParty);
             filter.SelectedIndexChanged += (s, e) => Rerender(200);
-            btnUser = new FlatButton("", "");
+            btnUser = new FlatButton("", "\uE77B");
             btnUser.Click += (s, e) => ShowUserMenu();
-            btnEnable = new FlatButton("", "");
-            btnDisable = new FlatButton("", "");
-            btnDelete = new FlatButton("", "", ButtonKind.Danger);
-            btnKill = new FlatButton("", "", ButtonKind.Danger);
-            btnOpen = new FlatButton("", "");
-            btnRefresh = new FlatButton("", "");
+            btnEnable = new FlatButton("", "\uE768");
+            btnDisable = new FlatButton("", "\uE769");
+            btnDelete = new FlatButton("", "\uE74D", ButtonKind.Danger);
+            btnKill = new FlatButton("", "\uE71A", ButtonKind.Danger);
+            btnOpen = new FlatButton("", "\uE838");
+            btnRefresh = new FlatButton("", "\uE72C");
             btnEnable.Click += (s, e) => DoToggle(true);
             btnDisable.Click += (s, e) => DoToggle(false);
             btnDelete.Click += (s, e) => DoDelete();
@@ -109,16 +114,16 @@ namespace Lighter
             toolbar.Resize += (s, e) => LayoutToolbar();
 
             // ----- menus -----
-            miEnable = AddMenuItem(menuAutorun, "", false, (s, e) => DoToggle(true));
-            miDisable = AddMenuItem(menuAutorun, "", false, (s, e) => DoToggle(false));
-            miDelete = AddMenuItem(menuAutorun, "", true, (s, e) => DoDelete());
+            miEnable = AddMenuItem(menuAutorun, "\uE768", false, (s, e) => DoToggle(true));
+            miDisable = AddMenuItem(menuAutorun, "\uE769", false, (s, e) => DoToggle(false));
+            miDelete = AddMenuItem(menuAutorun, "\uE74D", true, (s, e) => DoDelete());
             menuAutorun.Items.Add(new ToolStripSeparator());
-            miOpen = AddMenuItem(menuAutorun, "", false, (s, e) => DoOpen());
-            miCopy = AddMenuItem(menuAutorun, "", false, (s, e) => DoCopy());
-            miKill = AddMenuItem(menuProc, "", true, (s, e) => DoKill());
+            miOpen = AddMenuItem(menuAutorun, "\uE838", false, (s, e) => DoOpen());
+            miCopy = AddMenuItem(menuAutorun, "\uE8C8", false, (s, e) => DoCopy());
+            miKill = AddMenuItem(menuProc, "\uE71A", true, (s, e) => DoKill());
             menuProc.Items.Add(new ToolStripSeparator());
-            miProcOpen = AddMenuItem(menuProc, "", false, (s, e) => DoOpen());
-            miProcCopy = AddMenuItem(menuProc, "", false, (s, e) => DoCopy());
+            miProcOpen = AddMenuItem(menuProc, "\uE838", false, (s, e) => DoOpen());
+            miProcCopy = AddMenuItem(menuProc, "\uE8C8", false, (s, e) => DoCopy());
             SetupMenu(menuAutorun);
             SetupMenu(menuProc);
             SetupMenu(menuUser);
@@ -152,7 +157,7 @@ namespace Lighter
             footer.Dock = DockStyle.Bottom;
             footer.Height = S(40);
             status.SetBounds(S(18), 0, S(700), footer.Height);
-            btnBackup = new FlatButton("", "", ButtonKind.Ghost);
+            btnBackup = new FlatButton("", "\uE81C", ButtonKind.Ghost);
             btnBackup.SetBaseHeight(32);
             btnBackup.Click += (s, e) => OpenBackupFolder();
             footer.Controls.Add(status);
@@ -483,6 +488,8 @@ namespace Lighter
                 filter.Location = new Point(x, y);
                 x = filter.Right + S(8);
                 SetButton(btnUser, UserButtonText());
+                // A long account name ("NT AUTHORITY\LOCAL SERVICE") must not push the search box over the buttons.
+                if (btnUser.Width > S(220)) btnUser.Width = S(220);
                 btnUser.Location = new Point(x, y);
                 x = btnUser.Right + S(16);
             }
@@ -531,7 +538,13 @@ namespace Lighter
 
         string UserButtonText()
         {
-            return userFilter ?? L.T("Все пользователи", "All users");
+            return userFilter == null ? L.T("Все пользователи", "All users") : UserDisplay(userFilter);
+        }
+
+        /// <summary>A user key (see AutorunItem.UserKey) as text in the current language.</summary>
+        static string UserDisplay(string key)
+        {
+            return key == AutorunItem.EveryoneKey ? L.T("Для всех", "Everyone") : key;
         }
 
         void UpdateUserButton()
@@ -545,20 +558,22 @@ namespace Lighter
             // People first (profiles of this PC and "everyone"), then system accounts and groups tasks/services run as.
             var cmp = StringComparer.CurrentCultureIgnoreCase;
             var all = startup.Concat(tasks).Concat(services).ToList();
-            var people = new HashSet<string>(all.Where(i => i.Kind == SourceKind.Registry || i.Kind == SourceKind.StartupFolder)
-                .Select(i => i.UserName), StringComparer.OrdinalIgnoreCase);
-            var other = all.Select(i => i.UserName).Where(n => n.Length > 0 && !people.Contains(n))
+            var people = new HashSet<string>(all.Where(i => i.Kind == SourceKind.Registry || i.Kind == SourceKind.StartupFolder || i.Kind == SourceKind.Packaged)
+                .Select(i => i.UserKey), StringComparer.OrdinalIgnoreCase);
+            var other = all.Select(i => i.UserKey).Where(n => n.Length > 0 && !people.Contains(n))
                 .Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(n => n, cmp).ToList();
-            var groups = new List<List<string>> { new List<string> { null }, people.OrderBy(n => n, cmp).ToList(), other };
+            // "Everyone" first among the people, then the profiles by name.
+            var peopleSorted = people.OrderBy(n => n == AutorunItem.EveryoneKey ? 0 : 1).ThenBy(n => n, cmp).ToList();
+            var groups = new List<List<string>> { new List<string> { null }, peopleSorted, other };
             foreach (var group in groups.Where(g => g.Count > 0))
             {
                 if (menuUser.Items.Count > 0) menuUser.Items.Add(new ToolStripSeparator());
                 foreach (string name in group)
                 {
                     string n = name;
-                    var mi = new ToolStripMenuItem(n ?? L.T("Все пользователи", "All users"))
+                    var mi = new ToolStripMenuItem(n == null ? L.T("Все пользователи", "All users") : UserDisplay(n))
                     {
-                        Tag = new MenuTag { Glyph = string.Equals(n, userFilter, StringComparison.OrdinalIgnoreCase) ? "" : "" },
+                        Tag = new MenuTag { Glyph = string.Equals(n, userFilter, StringComparison.OrdinalIgnoreCase) ? "\uE73E" : "" },
                     };
                     mi.Click += (s, e) => SetUserFilter(n);
                     menuUser.Items.Add(mi);
@@ -589,6 +604,10 @@ namespace Lighter
             {
                 EnsureRendered(idx);
                 for (int i = 0; i < lists.Length; i++) lists[i].Visible = i == idx;
+                // The change may run later (queued behind a theme or language fade): refresh what depends on it.
+                UpdateButtons();
+                UpdateStatus();
+                if (tabBar.SelectedIndex == idx) lists[idx].Focus();
             }, 260, dir * S(36));
             if (toolbarChanges) Transition.CrossFade(toolbar, () => { LayoutToolbar(); UpdateSearchCue(); }, 260);
             UpdateButtons();
@@ -627,9 +646,13 @@ namespace Lighter
 
         void LoadWorker(HashSet<string> knownIcons)
         {
+            // A refresh looks at the files again: programs may have been updated or replaced meanwhile.
+            Signature.Reset();
+            PathUtil.Reset();
             var errors = new List<string>();
             var reg = new List<AutorunItem>();
             var folders = new List<AutorunItem>();
+            var pk = new List<AutorunItem>();
             var tk = new List<AutorunItem>();
             var sv = new List<AutorunItem>();
             var pr = new List<ProcInfo>();
@@ -641,6 +664,7 @@ namespace Lighter
             {
                 StartJob(errors, L.T("реестр", "registry"), () => { reg.AddRange(RegistryRunSource.Load()); Signature.Apply(reg); }),
                 StartJob(errors, L.T("папки автозагрузки", "startup folders"), () => { folders.AddRange(StartupFolderSource.Load()); Signature.Apply(folders); }),
+                StartJob(errors, L.T("приложения из пакетов", "app packages"), () => { pk.AddRange(PackagedAppSource.Load()); Signature.Apply(pk); }),
                 StartJob(errors, L.T("планировщик", "task scheduler"), () => { tk.AddRange(TaskSchedulerSource.Load()); Signature.Apply(tk); }),
                 StartJob(errors, L.T("службы", "services"), () => { sv.AddRange(ServiceSource.Load()); Signature.Apply(sv); }),
                 StartJob(errors, L.T("процессы", "processes"), () =>
@@ -650,7 +674,7 @@ namespace Lighter
                 }),
             };
             foreach (var j in jobs) j.Join();
-            var st = reg.Concat(folders).ToList();
+            var st = reg.Concat(folders).Concat(pk).ToList();
 
             var autorunPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var it in st.Concat(tk).Concat(sv))
@@ -695,6 +719,8 @@ namespace Lighter
             {
                 foreach (var lv in lists) lv.Loading = false;
                 RenderCurrent();
+                UpdateButtons();
+                UpdateStatus();
             }, wasFirst ? 320 : 220);
 
             loading = false;
@@ -732,7 +758,7 @@ namespace Lighter
         void Rerender(int ms)
         {
             MarkAllDirty();
-            Transition.CrossFade(listHost, RenderCurrent, ms);
+            Transition.CrossFade(listHost, () => { RenderCurrent(); UpdateButtons(); UpdateStatus(); }, ms);
             UpdateButtons();
             UpdateStatus();
         }
@@ -782,11 +808,6 @@ namespace Lighter
             lv.FitLastColumn();
         }
 
-        static HashSet<object> SelectedTags(ThemedListView lv)
-        {
-            return new HashSet<object>(lv.SelectedItems.Cast<ListViewItem>().Select(r => r.Tag));
-        }
-
         static string NotFoundText(string q)
         {
             return L.T("Ничего не найдено по запросу ", "Nothing matches ") + L.Quote(q);
@@ -797,13 +818,15 @@ namespace Lighter
         {
             if (filter.SelectedIndex == FilterThirdParty && it.IsSystem) return false;
             if (filter.SelectedIndex == FilterUnsigned && !it.Unsigned) return false;
-            if (userFilter != null && !string.Equals(it.UserName, userFilter, StringComparison.OrdinalIgnoreCase)) return false;
+            if (userFilter != null && !string.Equals(it.UserKey, userFilter, StringComparison.OrdinalIgnoreCase)) return false;
             return true;
         }
 
         void RenderAutoruns(ThemedListView lv, List<AutorunItem> items)
         {
-            var selected = SelectedTags(lv);
+            // By key, not by object: a refresh builds new items for the same entries.
+            var selected = new HashSet<string>(lv.SelectedItems.Cast<ListViewItem>().Select(r => ((AutorunItem)r.Tag).Key));
+            var selectedRows = new HashSet<object>();
             string q = search.Text.Trim();
             var rows = new List<ListViewItem>();
             int hidden = 0;
@@ -814,29 +837,30 @@ namespace Lighter
                 string publisher = it.PublisherText;
                 if (!Matches(q, it.Name, it.Command, publisher, location, it.UserName)) continue;
                 rows.Add(new ListViewItem(new[] { it.Name, it.StateText, publisher, it.UserName, it.Command, location }) { Tag = it });
+                if (selected.Count > 0 && selected.Contains(it.Key)) selectedRows.Add(it);
             }
             if (q.Length > 0)
             {
-                lv.EmptyGlyph = "";
+                lv.EmptyGlyph = "\uE721";
                 lv.EmptyText = NotFoundText(q);
             }
             else if (filter.SelectedIndex == FilterUnsigned && userFilter == null)
             {
-                lv.EmptyGlyph = "";
+                lv.EmptyGlyph = "\uE73E";
                 lv.EmptyText = L.T("Все файлы здесь подписаны", "Every file here is signed");
             }
             else if (hidden > 0)
             {
-                lv.EmptyGlyph = "";
+                lv.EmptyGlyph = "\uE71C";
                 lv.EmptyText = L.T("Подходящих записей нет. Скрыто фильтром: " + hidden + " — выберите «Все», чтобы их показать",
                     "No matching entries. " + hidden + " hidden by the filter — choose \"All\" to show them");
             }
             else
             {
-                lv.EmptyGlyph = "";
+                lv.EmptyGlyph = "\uE7E8";
                 lv.EmptyText = L.T("Записей нет", "No entries");
             }
-            Fill(lv, rows, selected);
+            Fill(lv, rows, selectedRows);
         }
 
         void RenderProcs()
@@ -857,7 +881,7 @@ namespace Lighter
                 rows.Add(row);
                 if (selected.Contains(pi.Pid)) selectedRows.Add(pi);
             }
-            lvProcs.EmptyGlyph = q.Length > 0 ? "" : "";
+            lvProcs.EmptyGlyph = q.Length > 0 ? "\uE721" : "\uE9D9";
             lvProcs.EmptyText = q.Length > 0 ? NotFoundText(q) : L.T("Записей нет", "No entries");
             Fill(lvProcs, rows, selectedRows);
         }
@@ -898,15 +922,16 @@ namespace Lighter
             if (procsTab)
             {
                 bool any = lvProcs.SelectedItems.Count > 0;
-                btnKill.Enabled = miKill.Enabled = any;
+                // Nothing is changed while a refresh is reading: its result would overwrite the change.
+                btnKill.Enabled = miKill.Enabled = any && !loading;
                 btnOpen.Enabled = miProcOpen.Enabled = miProcCopy.Enabled = any;
             }
             else
             {
                 var sel = SelectedAutoruns();
-                btnEnable.Enabled = miEnable.Enabled = sel.Any(i => i.CanToggle && !i.Enabled);
-                btnDisable.Enabled = miDisable.Enabled = sel.Any(i => i.CanToggle && i.Enabled);
-                btnDelete.Enabled = miDelete.Enabled = sel.Any(i => i.CanDelete);
+                btnEnable.Enabled = miEnable.Enabled = !loading && sel.Any(i => i.CanToggle && !i.Enabled);
+                btnDisable.Enabled = miDisable.Enabled = !loading && sel.Any(i => i.CanToggle && i.Enabled);
+                btnDelete.Enabled = miDelete.Enabled = !loading && sel.Any(i => i.CanDelete);
                 miDelete.Visible = tabBar.SelectedIndex != TabServices;
                 miDelete.Text = sel.Count > 0 && sel.All(i => i.ResetToDefault) ? L.T("Вернуть значение Windows", "Restore the Windows value") : L.T("Удалить", "Delete");
                 btnOpen.Enabled = miOpen.Enabled = miCopy.Enabled = sel.Count > 0;
@@ -944,9 +969,27 @@ namespace Lighter
             ShowToast(text, ToastKind.Error);
         }
 
+        /// <summary>
+        /// A confirmation dialog runs its own message loop: a refresh that finished meanwhile has rebuilt the
+        /// list, and the rows the user confirmed are gone.
+        /// </summary>
+        bool StillValid(ThemedListView lv, List<ListViewItem> rows)
+        {
+            return !loading && rows.All(r => r.ListView == lv);
+        }
+
+        /// <summary>Rows on their way out are no longer selected, so a second Del or Space cannot reach them.</summary>
+        void Unselect(ThemedListView lv, List<ListViewItem> rows)
+        {
+            lv.QuietSelection = true;
+            foreach (var r in rows) r.Selected = false;
+            lv.QuietSelection = false;
+            UpdateButtons();
+        }
+
         void DoToggle(bool enable)
         {
-            if (tabBar.SelectedIndex == TabProcs) return;
+            if (tabBar.SelectedIndex == TabProcs || loading) return;
             var lv = CurrentList;
             var rows = lv.SelectedItems.Cast<ListViewItem>()
                 .Where(r => { var it = r.Tag as AutorunItem; return it != null && it.CanToggle && it.Enabled != enable; })
@@ -958,8 +1001,10 @@ namespace Lighter
                         "Служба продолжит работать сейчас, но не запустится при следующей загрузке.\n\nОтключить?",
                         "Disabling services can break Windows or installed programs.\n" +
                         "The service keeps running now but will not start on the next boot.\n\nDisable?"),
-                    L.T("Отключить", "Disable"), "", false))
+                    L.T("Отключить", "Disable"), "\uE769", false))
                 return;
+
+            if (!StillValid(lv, rows)) return;
 
             var done = new List<ListViewItem>();
             var names = new List<string>();
@@ -995,7 +1040,7 @@ namespace Lighter
 
         void DoDelete()
         {
-            if (tabBar.SelectedIndex == TabProcs) return;
+            if (tabBar.SelectedIndex == TabProcs || loading) return;
             var lv = CurrentList;
             var rows = lv.SelectedItems.Cast<ListViewItem>()
                 .Where(r => { var it = r.Tag as AutorunItem; return it != null && it.CanDelete; })
@@ -1013,7 +1058,9 @@ namespace Lighter
             msg += L.T("\n\nСначала будет сохранена резервная копия:\n", "\n\nA backup copy is saved first:\n") + Backup.Dir;
             bool reset = rows.All(r => ((AutorunItem)r.Tag).ResetToDefault);
             if (!ThemedDialog.Confirm(this, reset ? L.T("Значение Windows", "Windows default") : L.T("Удаление", "Delete"), msg,
-                    reset ? L.T("Вернуть", "Restore") : L.T("Удалить", "Delete"), reset ? "" : "", true)) return;
+                    reset ? L.T("Вернуть", "Restore") : L.T("Удалить", "Delete"), reset ? "\uE777" : "\uE74D", true)) return;
+
+            if (!StillValid(lv, rows)) return;
 
             var removed = new List<ListViewItem>();
             var names = new List<string>();
@@ -1030,6 +1077,7 @@ namespace Lighter
                 }
                 catch (Exception ex) { errors.Add(it.Name + ": " + ex.Message); }
             }
+            Unselect(lv, removed);
             lv.FadeOutAndRemove(removed, () => { UpdateButtons(); UpdateStatus(); });
             if (errors.Count > 0) ReportErrors(errors);
             else ShowToast(Describe(names, L.T("удалено, копия — в «Резервные копии»", "deleted, a copy is in \"Backups\""),
@@ -1038,6 +1086,7 @@ namespace Lighter
 
         void DoKill()
         {
+            if (loading) return;
             var rows = lvProcs.SelectedItems.Cast<ListViewItem>()
                 .Where(r => ((ProcInfo)r.Tag).Pid != Process.GetCurrentProcess().Id)
                 .ToList();
@@ -1047,7 +1096,9 @@ namespace Lighter
                 ? L.T("Завершить процесс ", "End process ") + L.Quote(first.Name) + " (PID " + first.Pid + ")?"
                 : L.T("Завершить выбранные процессы (" + rows.Count + ")?", "End the selected processes (" + rows.Count + ")?");
             msg += L.T("\n\nНесохранённые данные в этих программах будут потеряны.", "\n\nUnsaved data in these programs will be lost.");
-            if (!ThemedDialog.Confirm(this, L.T("Завершение процесса", "End process"), msg, L.T("Завершить", "End"), "", true)) return;
+            if (!ThemedDialog.Confirm(this, L.T("Завершение процесса", "End process"), msg, L.T("Завершить", "End"), "\uE71A", true)) return;
+
+            if (!StillValid(lvProcs, rows)) return;
 
             var removed = new List<ListViewItem>();
             var names = new List<string>();
@@ -1064,6 +1115,7 @@ namespace Lighter
                 }
                 catch (Exception ex) { errors.Add(pi.Name + ": " + ex.Message); }
             }
+            Unselect(lvProcs, removed);
             lvProcs.FadeOutAndRemove(removed, () => { UpdateButtons(); UpdateStatus(); });
             if (errors.Count > 0) ReportErrors(errors);
             else ShowToast(Describe(names, L.T("завершён", "ended"), L.T("Завершено процессов: ", "Processes ended: ")), ToastKind.Success);
@@ -1111,7 +1163,7 @@ namespace Lighter
         {
             try
             {
-                Directory.CreateDirectory(Backup.Dir);
+                Backup.EnsureDir();
                 Process.Start("explorer.exe", "\"" + Backup.Dir + "\"");
             }
             catch (Exception ex) { ShowToast(L.T("Не удалось открыть папку: ", "Could not open the folder: ") + ex.Message, ToastKind.Error); }

@@ -14,7 +14,7 @@ if not exist bin mkdir bin
 if not exist obj mkdir obj
 
 set "OPTS=/nologo /preferreduilang:en-US /codepage:65001 /optimize+ /platform:anycpu"
-set "REFS=/r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.ServiceProcess.dll"
+set "REFS=/r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.ServiceProcess.dll /r:System.Xml.dll"
 
 rem 1. The .exe icon is drawn by the same code as the in-app logo (src\Logo.cs).
 "%CSC%" %OPTS% /target:exe /out:obj\MakeIcon.exe %REFS% tools\MakeIcon.cs src\Logo.cs src\Theme.cs src\Settings.cs

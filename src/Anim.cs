@@ -114,6 +114,9 @@ namespace Lighter
 
         /// <summary>Lines: "F stamp lateness work tweens" per frame, plus free-form notes. Null when off.</summary>
         public static readonly string FrameLog = Environment.GetEnvironmentVariable("LIGHTER_FRAMELOG");
+
+        /// <summary>Told about an exception thrown by a tween (the tween is dropped).</summary>
+        public static Action<Exception> Error;
         static readonly System.Text.StringBuilder logBuf = new System.Text.StringBuilder();
         static double logFlushed;
 
@@ -153,6 +156,15 @@ namespace Lighter
                     if (finished && tw.Done != null) tw.Done();
                 }
                 catch (ObjectDisposedException) { Finish(tw); }
+                catch (Exception ex)
+                {
+                    // A broken tween would throw again on every frame and stop the ones after it (including
+                    // the fade of the error dialog itself): drop it and report once.
+                    Finish(tw);
+                    Log("E " + ex.GetType().Name + ": " + ex.Message);
+                    var report = Error;
+                    if (report != null) report(ex);
+                }
             }
             if (tweens.Count == 0) active = false;
         }

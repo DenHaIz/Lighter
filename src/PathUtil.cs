@@ -17,8 +17,17 @@ namespace Lighter
             "cscript.exe", "mshta.exe", "conhost.exe", "explorer.exe", "dllhost.exe", "taskhostw.exe"
         };
 
-        /// <summary>Extracts the executable path from a command line (quotes, spaces, env vars, NT prefixes).</summary>
-        public static string ExtractExe(string command)
+        /// <summary>Forgets cached file versions (a refresh should see updated programs).</summary>
+        public static void Reset()
+        {
+            lock (publishers) publishers.Clear();
+        }
+
+        /// <summary>
+        /// Extracts the executable path from a command line (quotes, spaces, env vars, NT prefixes). A bare name
+        /// is looked up in workDir (a task's working folder) first, then in System32, Windows and PATH.
+        /// </summary>
+        public static string ExtractExe(string command, string workDir = null)
         {
             if (string.IsNullOrWhiteSpace(command)) return "";
             string s = Environment.ExpandEnvironmentVariables(command.Trim());
@@ -51,17 +60,20 @@ namespace Lighter
                     exe = sp > 0 ? s.Substring(0, sp) : s;
                 }
             }
-            return Resolve(exe.Trim().TrimEnd(','));
+            return Resolve(exe.Trim().TrimEnd(','), workDir);
         }
 
-        static string Resolve(string exe)
+        static string Resolve(string exe, string workDir)
         {
             if (exe.Length == 0) return exe;
             try
             {
                 if (Path.IsPathRooted(exe)) return exe;
                 string name = Path.HasExtension(exe) ? exe : exe + ".exe";
-                var dirs = new List<string> { Environment.SystemDirectory, WinDir };
+                var dirs = new List<string>();
+                if (!string.IsNullOrEmpty(workDir)) dirs.Add(workDir);
+                dirs.Add(Environment.SystemDirectory);
+                dirs.Add(WinDir);
                 string pathVar = Environment.GetEnvironmentVariable("PATH") ?? "";
                 dirs.AddRange(pathVar.Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries));
                 foreach (string d in dirs)
@@ -95,11 +107,15 @@ namespace Lighter
             return result;
         }
 
-        // Programs that run another file given on their command line.
+        // Programs that run another file given on their command line, including Windows tools that malware
+        // likes to start its payload with (they are signed by Microsoft, the payload is not).
         static readonly HashSet<string> launchers = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "rundll32.exe", "regsvr32.exe", "cmd.exe", "powershell.exe", "pwsh.exe", "wscript.exe", "cscript.exe",
-            "mshta.exe", "msiexec.exe", "conhost.exe", "explorer.exe", "dllhost.exe"
+            "mshta.exe", "msiexec.exe", "conhost.exe", "explorer.exe", "dllhost.exe",
+            "forfiles.exe", "pcalua.exe", "msbuild.exe", "installutil.exe", "regasm.exe", "regsvcs.exe", "cmstp.exe",
+            "bitsadmin.exe", "certutil.exe", "hh.exe", "odbcconf.exe", "msdt.exe", "schtasks.exe", "reg.exe",
+            "wsl.exe", "bash.exe",
         };
 
         public static bool IsLauncher(string path)
@@ -109,11 +125,15 @@ namespace Lighter
         }
 
         /// <summary>
-        /// The first existing file named in a command's arguments ("rundll32.exe C:\x\y.dll,Entry" gives y.dll;
-        /// bare file names are looked up in System32), or null.
+        /// The file a launcher runs, from its arguments ("rundll32.exe C:\x\y.dll,Entry" gives y.dll; bare file
+        /// names are looked up in System32), or null. A file outside Windows wins over a Windows one:
+        /// "rundll32 url.dll,FileProtocolHandler C:\x\evil.exe" runs evil.exe, not url.dll.
+        /// outside: the arguments also point outside Windows at something that is not a file here
+        /// (a URL, a missing path), so the Windows file found says little.
         /// </summary>
-        public static string FileInArgs(string command)
+        public static string FileInArgs(string command, out bool outside)
         {
+            outside = false;
             if (string.IsNullOrEmpty(command)) return null;
             string s = Environment.ExpandEnvironmentVariables(command.Trim());
             int i;
@@ -139,9 +159,11 @@ namespace Lighter
                     tokens.Add(s.Substring(start, i - start));
                 }
             }
+            string windowsFile = null;
             foreach (string raw in tokens)
             {
                 string t = raw;
+                if (t.IndexOf("://", StringComparison.Ordinal) > 0) { outside = true; continue; }   // regsvr32 /i:http://…, mshta http://…
                 int colon = t.IndexOf(':');
                 if (t.StartsWith("/") && colon > 0) t = t.Substring(colon + 1);   // regsvr32 /i:file
                 int comma = t.IndexOf(',');
@@ -152,18 +174,29 @@ namespace Lighter
                 {
                     if (Path.IsPathRooted(t))
                     {
-                        if (SafeExists(t)) return t;
+                        bool inWindows = IsUnderWindows(t);
+                        if (SafeExists(t))
+                        {
+                            if (!inWindows) return t;
+                            if (windowsFile == null) windowsFile = t;
+                        }
+                        else if (!inWindows && t.IndexOf('\\') >= 0) outside = true;
                         continue;
                     }
                     if (Path.GetExtension(t).Length > 1)
                     {
                         string sys = Path.Combine(Environment.SystemDirectory, t);
-                        if (SafeExists(sys)) return sys;
+                        if (windowsFile == null && SafeExists(sys)) windowsFile = sys;
                     }
                 }
                 catch { }
             }
-            return null;
+            return windowsFile;
+        }
+
+        static bool IsUnderWindows(string path)
+        {
+            return path.StartsWith(WinDir.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase);
         }
 
         public static bool IsHost(string path)

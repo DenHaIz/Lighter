@@ -42,11 +42,23 @@ namespace Lighter
     class ThemedListView : ListView, IScalable
     {
         /// <summary>Row height and columns follow the zoom (the font is switched by the window).</summary>
+        int scaleUnit = Theme.S(100);
+
         public void ApplyScale()
         {
             var old = SmallImageList;
             SmallImageList = new ImageList { ImageSize = new Size(1, Theme.S(30)) };
             if (old != null) old.Dispose();
+            // Widths set by hand grow and shrink with the zoom too (proportional columns are refitted anyway).
+            int unit = Theme.S(100);
+            if (ColumnWeights == null && unit != scaleUnit && scaleUnit > 0 && Columns.Count > 1)
+            {
+                BeginUpdate();
+                for (int i = 0; i < Columns.Count - 1; i++)
+                    Columns[i].Width = Math.Max(Theme.S(40), Columns[i].Width * unit / scaleUnit);
+                EndUpdate();
+            }
+            scaleUnit = unit;
             FitLastColumn();
             if (skeleton != null && skeleton.Visible) PlaceSkeleton();
             Invalidate();
@@ -839,6 +851,7 @@ namespace Lighter
         {
             Bitmap b;
             if (scaledIcons.TryGetValue(src, out b) && b.Width == size) return b;
+            if (b != null) b.Dispose();   // the zoom changed: the old size is not drawn any more
             b = new Bitmap(size, size, PixelFormat.Format32bppPArgb);
             using (var g = Graphics.FromImage(b))
             {

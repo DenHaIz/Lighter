@@ -8,6 +8,7 @@ namespace Lighter
     static class StartupFolderSource
     {
         const string ShellFolders = @"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders";
+        const string DefaultStartup = @"%USERPROFILE%\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup";
 
         /// <summary>The all-users folder plus the Startup folder of every user profile on the PC.</summary>
         public static List<AutorunItem> Load()
@@ -25,17 +26,20 @@ namespace Lighter
 
                 foreach (var user in UserProfile.All())
                 {
+                    string dir = null;
+                    off = null;
                     try
                     {
-                        string dir;
                         // Read what is needed and release the hive before touching files.
                         using (var root = HiveRoot.Open(user, false))
                         {
                             off = StartupApproved.ReadDisabled(root.Key, "StartupFolder");
-                            dir = user.IsMe ? Environment.GetFolderPath(Environment.SpecialFolder.Startup) : StartupDir(root.Key, user);
+                            dir = StartupDir(root.Key, user);
                         }
-                        AddFolder(list, shell, dir, user, off);
                     }
+                    catch { } // hive locked or missing (mandatory profile...): the folder itself is still readable
+                    if (dir == null) dir = user.ExpandPath(DefaultStartup);
+                    try { AddFolder(list, shell, dir, user, off ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase)); }
                     catch { }
                 }
             }
@@ -51,7 +55,7 @@ namespace Lighter
             string path = null;
             using (var k = root.OpenSubKey(ShellFolders))
                 if (k != null) path = k.GetValue("Startup", null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string;
-            if (string.IsNullOrEmpty(path)) path = @"%USERPROFILE%\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup";
+            if (string.IsNullOrEmpty(path)) path = DefaultStartup;
             return user.ExpandPath(path);
         }
 
@@ -102,10 +106,13 @@ namespace Lighter
         /// <summary>Moves the file into the backup folder instead of deleting it.</summary>
         public static string Delete(AutorunItem it)
         {
-            string backup = Backup.MoveFile(it.FilePath);
+            // Hive first: if it cannot be opened, nothing has been touched yet.
             using (var root = HiveRoot.Open(it.User, true))
+            {
+                string backup = Backup.MoveFile(it.FilePath, it.User);
                 StartupApproved.Remove(root.Key, it.ApprovedSub, it.ApprovedName);
-            return backup;
+                return backup;
+            }
         }
     }
 }

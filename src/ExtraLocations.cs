@@ -130,14 +130,23 @@ namespace Lighter
                 if (k == null) return;
                 foreach (string exe in k.GetSubKeyNames())
                 {
-                    using (var sub = k.OpenSubKey(exe))
+                    try
                     {
-                        string dbg = sub == null ? null : sub.GetValue("Debugger") as string;
-                        if (string.IsNullOrEmpty(dbg)) continue;
-                        var it = Item(Special.Ifeo, exe, dbg, path + "\\" + exe, "Debugger", "IFEO\\" + exe + " (Debugger)", wow32);
-                        it.AlwaysShow = true;
-                        list.Add(it);
+                        using (var sub = k.OpenSubKey(exe))
+                        {
+                            string dbg = sub == null ? null : sub.GetValue("Debugger") as string;
+                            if (string.IsNullOrEmpty(dbg)) continue;
+                            // IFEO is shared between the 64- and 32-bit views on current Windows: the same value
+                            // shows up under WOW6432Node too.
+                            if (wow32 && list.Any(x => x.Special == Special.Ifeo && !x.Wow32
+                                    && string.Equals(x.Name, exe, StringComparison.OrdinalIgnoreCase) && x.Command == dbg))
+                                continue;
+                            var it = Item(Special.Ifeo, exe, dbg, path + "\\" + exe, "Debugger", "IFEO\\" + exe + " (Debugger)", wow32);
+                            it.AlwaysShow = true;
+                            list.Add(it);
+                        }
                     }
+                    catch { } // a subkey locked by security software must not hide the rest
                 }
             }
         }
@@ -149,31 +158,44 @@ namespace Lighter
                 if (k == null) return;
                 foreach (string id in k.GetSubKeyNames())
                 {
-                    using (var sub = k.OpenSubKey(id))
-                    {
-                        if (sub == null) continue;
-                        string stub = sub.GetValue("StubPath", null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string;
-                        if (string.IsNullOrEmpty(stub)) continue;
-                        string name = sub.GetValue("") as string;
-                        if (string.IsNullOrEmpty(name) || name.StartsWith("@")) name = id;
-                        var it = Item(Special.ActiveSetup, name, stub, path + "\\" + id, "StubPath", "Active Setup\\" + id, wow32);
-                        // ShellComponent: Active Setup calls this DLL with StubPath as its argument.
-                        string shell = sub.GetValue("ShellComponent") as string;
-                        if (!string.IsNullOrEmpty(shell))
-                        {
-                            string dll = Environment.ExpandEnvironmentVariables(shell);
-                            if (!Path.IsPathRooted(dll)) dll = Path.Combine(wow32 ? Environment.GetFolderPath(Environment.SpecialFolder.SystemX86) : Environment.SystemDirectory, dll);
-                            it.ExePath = it.SignPath = dll;
-                            it.FileExists = PathUtil.SafeExists(dll);
-                            it.Publisher = PathUtil.GetPublisher(dll);
-                            it.Command = dll + " " + stub;
-                        }
-                        object installed = sub.GetValue("IsInstalled");
-                        it.Enabled = installed == null || Convert.ToInt32(installed) != 0;
-                        it.CanToggle = true;
-                        list.Add(it);
-                    }
+                    try { AddActiveSetupEntry(list, k, id, path, wow32); }
+                    catch { } // one unreadable component must not hide the rest
                 }
+            }
+        }
+
+        static int ToInt(object v, int fallback)
+        {
+            if (v is int) return (int)v;
+            int n;
+            return v != null && int.TryParse(Convert.ToString(v).Trim(), out n) ? n : fallback;
+        }
+
+        static void AddActiveSetupEntry(List<AutorunItem> list, RegistryKey k, string id, string path, bool wow32)
+        {
+            using (var sub = k.OpenSubKey(id))
+            {
+                if (sub == null) return;
+                string stub = sub.GetValue("StubPath", null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string;
+                if (string.IsNullOrEmpty(stub)) return;
+                string name = sub.GetValue("") as string;
+                if (string.IsNullOrEmpty(name) || name.StartsWith("@")) name = id;
+                var it = Item(Special.ActiveSetup, name, stub, path + "\\" + id, "StubPath", "Active Setup\\" + id, wow32);
+                // ShellComponent: Active Setup calls this DLL with StubPath as its argument.
+                string shell = sub.GetValue("ShellComponent") as string;
+                if (!string.IsNullOrEmpty(shell))
+                {
+                    string dll = Environment.ExpandEnvironmentVariables(shell);
+                    if (!Path.IsPathRooted(dll)) dll = Path.Combine(wow32 ? Environment.GetFolderPath(Environment.SpecialFolder.SystemX86) : Environment.SystemDirectory, dll);
+                    it.ExePath = it.SignPath = dll;
+                    it.FileExists = PathUtil.SafeExists(dll);
+                    it.Publisher = PathUtil.GetPublisher(dll);
+                    it.Command = dll + " " + stub;
+                }
+                object installed = sub.GetValue("IsInstalled");
+                it.Enabled = ToInt(installed, 1) != 0;
+                it.CanToggle = true;
+                list.Add(it);
             }
         }
 
@@ -218,7 +240,7 @@ namespace Lighter
                 it.ExePath = it.SignPath = PathUtil.ExtractExe(first);
                 it.FileExists = PathUtil.SafeExists(it.ExePath);
                 it.Publisher = PathUtil.GetPublisher(it.ExePath);
-                it.Enabled = Convert.ToInt32(k.GetValue("LoadAppInit_DLLs", 0)) == 1;
+                it.Enabled = ToInt(k.GetValue("LoadAppInit_DLLs"), 0) == 1;
                 it.CanToggle = true;
                 it.AlwaysShow = true;
                 list.Add(it);
@@ -250,7 +272,7 @@ namespace Lighter
                 if (k == null) throw new InvalidOperationException(L.T("Раздел реестра не найден.", "Registry key not found."));
                 object value = k.GetValue(it.ApprovedName, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
                 if (value == null) throw new InvalidOperationException(L.T("Запись уже удалена.", "The entry has already been deleted."));
-                string backup = Backup.ExportRegValue(root.Name + "\\" + it.RegPath, it.ApprovedName, value, k.GetValueKind(it.ApprovedName), it.Name);
+                string backup = Backup.ExportRegValue(root.Name + "\\" + it.RegPath, it.ApprovedName, value, k.GetValueKind(it.ApprovedName), it.Name, it.User);
                 switch (it.Special)
                 {
                     case Special.Winlogon:

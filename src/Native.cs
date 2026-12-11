@@ -72,6 +72,17 @@ namespace Lighter
         [DllImport("user32.dll", SetLastError = true)]
         static extern bool DestroyIcon(IntPtr icon);
 
+        [DllImport("shlwapi.dll", CharSet = CharSet.Unicode)]
+        static extern int SHLoadIndirectString(string source, StringBuilder outBuf, int cchOutBuf, IntPtr reserved);
+
+        /// <summary>Resolves "@%SystemRoot%\x.dll,-100" style strings; plain text is returned as is, failures as null.</summary>
+        public static string LoadIndirect(string s)
+        {
+            if (string.IsNullOrEmpty(s) || s[0] != '@') return s;
+            var sb = new StringBuilder(512);
+            return SHLoadIndirectString(Environment.ExpandEnvironmentVariables(s), sb, sb.Capacity, IntPtr.Zero) == 0 ? sb.ToString() : null;
+        }
+
         [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
         public static extern int SetWindowTheme(IntPtr hwnd, string subAppName, string subIdList);
 
@@ -92,7 +103,8 @@ namespace Lighter
                     if (delayed.HasValue)
                     {
                         var info = new SERVICE_DELAYED_AUTO_START_INFO { fDelayedAutostart = delayed.Value ? 1 : 0 };
-                        ChangeServiceConfig2(svc, SERVICE_CONFIG_DELAYED_AUTO_START_INFO, ref info);
+                        if (!ChangeServiceConfig2(svc, SERVICE_CONFIG_DELAYED_AUTO_START_INFO, ref info))
+                            throw new Win32Exception();
                     }
                 }
                 finally { CloseServiceHandle(svc); }

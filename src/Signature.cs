@@ -16,14 +16,20 @@ namespace Lighter
         /// <summary>Who signed it (certificate name), when the signature checks out.</summary>
         public string Signer = "";
 
+        /// <summary>
+        /// Signed by Microsoft as its own code. Exact names only: "Microsoft Windows Hardware Compatibility
+        /// Publisher" (WHQL) signs third-party drivers and their helper services, which are not part of Windows.
+        /// </summary>
         public bool IsMicrosoft
         {
-            get
-            {
-                return State == SigState.Signed && (Signer.StartsWith("Microsoft Windows", StringComparison.OrdinalIgnoreCase)
-                    || Signer.Equals("Microsoft Corporation", StringComparison.OrdinalIgnoreCase));
-            }
+            get { return State == SigState.Signed && MicrosoftSigners.Contains(Signer); }
         }
+
+        static readonly HashSet<string> MicrosoftSigners = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "Microsoft Windows", "Microsoft Windows Publisher", "Microsoft Corporation",
+            "Microsoft Windows Early Launch Anti-malware Publisher",
+        };
 
         public static readonly SigInfo NoFile = new SigInfo { State = SigState.NoFile };
     }
@@ -44,28 +50,44 @@ namespace Lighter
             var list = items.ToList();
             foreach (var it in list)
             {
-                // rundll32 x.dll, powershell script.ps1 ...: the file it runs is what counts, not the Microsoft-signed
-                // launcher. A launcher with nothing to check (powershell -enc ...) is never "system".
-                if (it.Kind == SourceKind.Service || !PathUtil.IsLauncher(it.SignPath)) continue;
-                string target = PathUtil.FileInArgs(it.Command);
+                // rundll32 x.dll, powershell script.ps1, a service "cmd /c x.bat" ...: the file it runs is what counts,
+                // not the Microsoft-signed launcher. A launcher with nothing to check (powershell -enc ...), or one
+                // pointed at something outside Windows that is not a file here (a URL, a missing path), is never
+                // "system".
+                if (!PathUtil.IsLauncher(it.SignPath)) continue;
+                string cmd = it.User != null ? it.User.ExpandPath(it.Command) : it.Command;
+                bool outside;
+                string target = PathUtil.FileInArgs(cmd, out outside);
                 if (target != null)
                 {
                     it.SignPath = target;
                     it.Publisher = PathUtil.GetPublisher(target);
                 }
-                else it.AlwaysShow = true;
+                if (target == null || outside) it.AlwaysShow = true;
             }
             var paths = list.Select(i => i.SignPath).Where(p => !string.IsNullOrEmpty(p)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
             Parallel.ForEach(paths, new ParallelOptions { MaxDegreeOfParallelism = Math.Min(4, Environment.ProcessorCount) }, p => Check(p));
             foreach (var it in list)
             {
                 it.Sig = string.IsNullOrEmpty(it.SignPath) ? SigInfo.NoFile : Check(it.SignPath);
-                // Plain Run keys and Startup folders stay visible as in Task Manager; elsewhere (services, tasks,
-                // Winlogon, Active Setup...) what Microsoft signed is part of Windows.
-                bool plain = (it.Kind == SourceKind.Registry && it.Special == Special.None) || it.Kind == SourceKind.StartupFolder;
+                // Files inside an MSIX package often carry no signature of their own: the package is signed as a
+                // whole and Windows checks it when installing. Show the package's publisher then.
+                if (it.Kind == SourceKind.Packaged && it.Sig.State == SigState.Unsigned && !string.IsNullOrEmpty(it.PackagePublisher))
+                    it.Sig = new SigInfo { State = SigState.Signed, Signer = it.PackagePublisher + " (MSIX)" };
+                // Plain Run keys, Startup folders and app packages stay visible as in Task Manager; elsewhere
+                // (services, tasks, Winlogon, Active Setup...) what Microsoft signed is part of Windows.
+                bool plain = (it.Kind == SourceKind.Registry && it.Special == Special.None) || it.Kind == SourceKind.StartupFolder
+                    || it.Kind == SourceKind.Packaged;
                 if (it.Sig.IsMicrosoft && !it.AlwaysShow && !plain) it.IsSystem = true;
                 if (it.Sig.State == SigState.Signed) it.Publisher = it.Sig.Signer;
             }
+        }
+
+        /// <summary>Forgets earlier results: on a refresh, files may have been updated or replaced.</summary>
+        public static void Reset()
+        {
+            lock (files) files.Clear();
+            lock (catalogs) catalogs.Clear();
         }
 
         public static SigInfo Check(string path)

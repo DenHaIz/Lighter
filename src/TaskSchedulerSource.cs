@@ -1,16 +1,22 @@
 using System;
 using System.Collections.Generic;
-using System.Text;
+using System.IO;
+using System.Linq;
+using System.Xml;
+using Microsoft.Win32;
 
 namespace Lighter
 {
     /// <summary>
     /// Task Scheduler (COM "Schedule.Service"): tasks that start at logon or at boot, plus every third-party task
-    /// with any trigger (updaters on a schedule etc.). Microsoft tasks are listed only for logon/boot.
+    /// with any trigger (updaters on a schedule etc.). In the \Microsoft folders only logon/boot tasks are listed
+    /// (the rest is hundreds of maintenance tasks), unless a task there runs a program from outside Windows.
+    /// Whether a task is part of Windows is decided by the signature of what it runs, not by its folder.
     /// </summary>
     static class TaskSchedulerSource
     {
         const int EnumHidden = 1;
+        static readonly string WinDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows).TrimEnd('\\') + "\\";
 
         static object Connect()
         {
@@ -23,131 +29,222 @@ namespace Lighter
         {
             var list = new List<AutorunItem>();
             object svc = Connect();
-            try { Walk(Com.Call(svc, "GetFolder", "\\"), list); }
+            try { Walk(Com.Call(svc, "GetFolder", "\\"), "\\", list); }
             finally { Com.Release(svc); }
             return list;
         }
 
-        static void Walk(object folder, List<AutorunItem> list)
+        /// <summary>One folder and its subfolders. A failure in one place skips only that task or folder.</summary>
+        static void Walk(object folder, string folderPath, List<AutorunItem> list)
         {
+            object tasks = null, subs = null;
             try
             {
-                string folderPath = (string)Com.Get(folder, "Path");
-                object tasks = null;
+                try { folderPath = (string)Com.Get(folder, "Path"); }
+                catch { }
                 try { tasks = Com.Call(folder, "GetTasks", EnumHidden); }
                 catch { }
                 if (tasks != null)
                 {
-                    foreach (object task in Com.Items(tasks))
+                    int count = 0;
+                    try { count = Convert.ToInt32(Com.Get(tasks, "Count")); }
+                    catch { }
+                    for (int i = 1; i <= count; i++)
                     {
+                        object task = null;
                         try
                         {
-                            AutorunItem it = FromTask(task, folderPath);
+                            task = Com.Get(tasks, "Item", i);
+                            AutorunItem it;
+                            try { it = FromTask(task, folderPath); }
+                            catch
+                            {
+                                // The task is listed but its definition cannot be read: still show it,
+                                // so nothing is hidden silently.
+                                it = Unreadable(task, folderPath);
+                            }
                             if (it != null) list.Add(it);
                         }
-                        catch
-                        {
-                            // The task is listed but its definition cannot be read: still show it
-                            // (unless it is a Microsoft task) so nothing is hidden silently.
-                            AutorunItem it = Unreadable(task, folderPath);
-                            if (it != null) list.Add(it);
-                        }
+                        catch { } // deleted while we were reading
                         finally { Com.Release(task); }
                     }
-                    Com.Release(tasks);
                 }
 
-                object subs = null;
                 try { subs = Com.Call(folder, "GetFolders", 0); }
                 catch { }
                 if (subs != null)
                 {
-                    foreach (object sub in Com.Items(subs)) Walk(sub, list);
-                    Com.Release(subs);
+                    int count = 0;
+                    try { count = Convert.ToInt32(Com.Get(subs, "Count")); }
+                    catch { }
+                    for (int i = 1; i <= count; i++)
+                    {
+                        object sub;
+                        try { sub = Com.Get(subs, "Item", i); }
+                        catch { continue; }
+                        Walk(sub, folderPath, list);   // the subfolder reads its own path
+                    }
                 }
             }
-            finally { Com.Release(folder); }
+            finally
+            {
+                Com.Release(tasks);
+                Com.Release(subs);
+                Com.Release(folder);
+            }
         }
-
-        static readonly string[] TriggerTags =
-        {
-            "<LogonTrigger", "<BootTrigger", "<TimeTrigger", "<CalendarTrigger", "<IdleTrigger",
-            "<EventTrigger", "<SessionStateChangeTrigger", "<RegistrationTrigger",
-        };
-
-        static readonly TaskTriggers[] TriggerFlags =
-        {
-            TaskTriggers.Logon, TaskTriggers.Boot, TaskTriggers.Schedule, TaskTriggers.Schedule, TaskTriggers.Idle,
-            TaskTriggers.Event, TaskTriggers.Session, TaskTriggers.Registration,
-        };
 
         static bool IsSystemFolder(string folderPath)
         {
             return folderPath.StartsWith("\\Microsoft", StringComparison.OrdinalIgnoreCase);
         }
 
-        /// <summary>
-        /// One COM call per task: the task XML. A plain text check of the triggers rejects most tasks
-        /// before anything else is read.
-        /// </summary>
+        static bool InWindows(string path)
+        {
+            return !string.IsNullOrEmpty(path) && path.StartsWith(WinDir, StringComparison.OrdinalIgnoreCase);
+        }
+
+        class ExecAction
+        {
+            public string Command, Exe;
+        }
+
+        static TaskTriggers TriggerFlag(string localName)
+        {
+            switch (localName)
+            {
+                case "LogonTrigger": return TaskTriggers.Logon;
+                case "BootTrigger": return TaskTriggers.Boot;
+                case "TimeTrigger": case "CalendarTrigger": return TaskTriggers.Schedule;
+                case "IdleTrigger": return TaskTriggers.Idle;
+                case "EventTrigger": return TaskTriggers.Event;
+                case "SessionStateChangeTrigger": return TaskTriggers.Session;
+                case "RegistrationTrigger": return TaskTriggers.Registration;
+                // Undocumented ones such as WnfStateChangeTrigger (a system state change) still start the task.
+                default: return localName.EndsWith("Trigger", StringComparison.Ordinal) ? TaskTriggers.Event : TaskTriggers.Unknown;
+            }
+        }
+
+        static XmlElement Child(XmlNode parent, string localName)
+        {
+            if (parent == null) return null;
+            foreach (XmlNode n in parent.ChildNodes)
+                if (n.NodeType == XmlNodeType.Element && n.LocalName == localName) return (XmlElement)n;
+            return null;
+        }
+
+        static IEnumerable<XmlElement> Children(XmlNode parent)
+        {
+            if (parent == null) yield break;
+            foreach (XmlNode n in parent.ChildNodes)
+                if (n.NodeType == XmlNodeType.Element) yield return (XmlElement)n;
+        }
+
+        static string Text(XmlNode parent, string localName)
+        {
+            var e = Child(parent, localName);
+            return e == null ? "" : e.InnerText.Trim();
+        }
+
+        /// <summary>One COM call per task (its XML); the triggers decide early whether to read the rest.</summary>
         static AutorunItem FromTask(object task, string folderPath)
         {
             string xml = (string)Com.Get(task, "Xml");
-            bool system = IsSystemFolder(folderPath);
+            var doc = new XmlDocument { XmlResolver = null };
+            doc.LoadXml(xml);
+            XmlElement root = doc.DocumentElement;
+
+            // Triggers that are switched off (<Enabled>false</Enabled>) never start the task.
             var triggers = TaskTriggers.Unknown;
-            for (int i = 0; i < TriggerTags.Length; i++)
-                if (xml.IndexOf(TriggerTags[i], StringComparison.Ordinal) >= 0) triggers |= TriggerFlags[i];
-            // Microsoft tasks: only logon/boot (the rest is hundreds of maintenance tasks).
-            // Third-party tasks: anything that starts by itself.
-            if (system ? (triggers & (TaskTriggers.Logon | TaskTriggers.Boot)) == 0 : triggers == TaskTriggers.Unknown)
+            foreach (var t in Children(Child(root, "Triggers")))
+                if (!string.Equals(Text(t, "Enabled"), "false", StringComparison.OrdinalIgnoreCase))
+                    triggers |= TriggerFlag(t.LocalName);
+
+            bool system = IsSystemFolder(folderPath);
+            if (triggers == TaskTriggers.Unknown) return null;   // nothing starts it by itself
+
+            // Every <Exec> action (an action may carry an id: <Exec id="…">); the one that runs something from
+            // outside Windows is what the task is judged by.
+            var execs = new List<ExecAction>();
+            string comClass = null;
+            foreach (var a in Children(Child(root, "Actions")))
+            {
+                if (a.LocalName == "Exec")
+                {
+                    string path = Text(a, "Command"), args = Text(a, "Arguments"), dir = Text(a, "WorkingDirectory");
+                    string cmd = PathUtil.Quote(path) + (args.Length > 0 ? " " + args : "");
+                    string workDir = dir.Length > 0 ? Environment.ExpandEnvironmentVariables(dir.Trim('"')) : null;
+                    execs.Add(new ExecAction { Command = cmd, Exe = PathUtil.ExtractExe(cmd, workDir) });
+                }
+                else if (a.LocalName == "ComHandler" && comClass == null) comClass = Text(a, "ClassId");
+            }
+            var main = execs.FirstOrDefault(e => !InWindows(e.Exe)) ?? execs.FirstOrDefault();
+
+            // \Microsoft: only what starts at logon/boot, or what runs a program from outside Windows.
+            if (system && (triggers & (TaskTriggers.Logon | TaskTriggers.Boot)) == 0 && (main == null || InWindows(main.Exe)))
                 return null;
 
-            string cmd = "", exe = "";
-            int exec = xml.IndexOf("<Exec>", StringComparison.Ordinal);
-            if (exec >= 0)
+            string cmdText = "", exe = "", signPath = "";
+            bool isSystem = false;
+            if (main != null)
             {
-                int end = xml.IndexOf("</Exec>", exec, StringComparison.Ordinal);
-                string path = Tag(xml, "Command", exec, end);
-                string args = Tag(xml, "Arguments", exec, end);
-                cmd = PathUtil.Quote(path) + (args.Length > 0 ? " " + args : "");
-                exe = PathUtil.ExtractExe(cmd);
+                cmdText = main.Command + (execs.Count > 1 ? "  (+" + (execs.Count - 1) + ")" : "");
+                exe = signPath = main.Exe;
             }
-            else
+            else if (comClass != null)
             {
-                int com = xml.IndexOf("<ComHandler>", StringComparison.Ordinal);
-                if (com >= 0) cmd = "COM " + Tag(xml, "ClassId", com, -1);
+                cmdText = "COM " + comClass;
+                // A COM handler runs a DLL: its signature tells whose task it is.
+                signPath = ComServer(comClass);
+                if (signPath.Length == 0) isSystem = system;   // nothing to check: trust the folder
             }
 
-            bool enabled = (bool)Com.Get(task, "Enabled");
             var it = new AutorunItem
             {
                 Kind = SourceKind.Task,
                 Name = (string)Com.Get(task, "Name"),
                 TaskPath = (string)Com.Get(task, "Path"),
-                Command = cmd,
+                Command = cmdText,
                 ExePath = exe,
-                SignPath = exe,
-                Enabled = enabled,
+                SignPath = signPath,
+                Enabled = (bool)Com.Get(task, "Enabled"),
                 TaskFolder = folderPath,
                 Triggers = triggers,
-                RunAs = RunAsName(xml),
-                IsSystem = system,
+                RunAs = RunAsName(root),
+                IsSystem = isSystem,
                 CanToggle = true,
                 CanDelete = true,
             };
             it.FileExists = exe.Length == 0 || PathUtil.SafeExists(exe);
-            it.Publisher = PathUtil.GetPublisher(exe);
+            it.Publisher = PathUtil.GetPublisher(signPath);
             if (it.Publisher.Length == 0)
             {
-                string author = Tag(xml, "Author", 0, -1);
+                string author = Text(Child(root, "RegistrationInfo"), "Author");
                 if (author.Length > 0 && !author.StartsWith("$(")) it.Publisher = author;
             }
             return it;
         }
 
+        /// <summary>The DLL registered for a COM class (InprocServer32), or "".</summary>
+        static string ComServer(string clsid)
+        {
+            try
+            {
+                using (var hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+                using (var k = hklm.OpenSubKey(@"SOFTWARE\Classes\CLSID\" + clsid.Trim() + @"\InprocServer32"))
+                {
+                    string dll = k == null ? null : k.GetValue("") as string;
+                    if (string.IsNullOrEmpty(dll)) return "";
+                    dll = Environment.ExpandEnvironmentVariables(dll.Trim('"'));
+                    if (!Path.IsPathRooted(dll)) dll = Path.Combine(Environment.SystemDirectory, dll);
+                    return PathUtil.SafeExists(dll) ? dll : "";
+                }
+            }
+            catch { return ""; }
+        }
+
         static AutorunItem Unreadable(object task, string folderPath)
         {
-            if (IsSystemFolder(folderPath)) return null;
             try
             {
                 var it = new AutorunItem
@@ -156,6 +253,8 @@ namespace Lighter
                     Name = (string)Com.Get(task, "Name"),
                     TaskPath = (string)Com.Get(task, "Path"),
                     TaskFolder = folderPath,
+                    // Under \Microsoft it is most likely a protected Windows task: listed, but only under "All".
+                    IsSystem = IsSystemFolder(folderPath),
                     CanToggle = true,
                     CanDelete = true,
                 };
@@ -170,56 +269,13 @@ namespace Lighter
         /// The account from &lt;Principal&gt;: a user name (without domain), SYSTEM, or a group such as
         /// "Users" (the task then runs for everyone who logs on).
         /// </summary>
-        static string RunAsName(string xml)
+        static string RunAsName(XmlElement root)
         {
-            int p = xml.IndexOf("<Principals>", StringComparison.Ordinal);
-            if (p < 0) return "";
-            string id = Tag(xml, "UserId", p, -1);
-            if (id.Length == 0) id = Tag(xml, "GroupId", p, -1);
+            var principal = Child(Child(root, "Principals"), "Principal");
+            if (principal == null) return "";
+            string id = Text(principal, "UserId");
+            if (id.Length == 0) id = Text(principal, "GroupId");
             return Accounts.Name(id);
-        }
-
-        /// <summary>Text of the first &lt;name&gt; element between from and limit (-1 = end of text).</summary>
-        static string Tag(string xml, string name, int from, int limit)
-        {
-            int s = xml.IndexOf("<" + name + ">", from, StringComparison.Ordinal);
-            if (s < 0 || (limit >= 0 && s > limit)) return "";
-            s += name.Length + 2;
-            int e = xml.IndexOf("</" + name + ">", s, StringComparison.Ordinal);
-            return e < 0 ? "" : XmlDecode(xml.Substring(s, e - s).Trim());
-        }
-
-        static string XmlDecode(string s)
-        {
-            if (s.IndexOf('&') < 0) return s;
-            var sb = new StringBuilder(s.Length);
-            for (int i = 0; i < s.Length; i++)
-            {
-                int semi;
-                if (s[i] != '&' || (semi = s.IndexOf(';', i)) < 0) { sb.Append(s[i]); continue; }
-                string ent = s.Substring(i + 1, semi - i - 1);
-                string rep = null;
-                switch (ent)
-                {
-                    case "amp": rep = "&"; break;
-                    case "lt": rep = "<"; break;
-                    case "gt": rep = ">"; break;
-                    case "quot": rep = "\""; break;
-                    case "apos": rep = "'"; break;
-                    default:
-                        try
-                        {
-                            if (ent.StartsWith("#x")) rep = char.ConvertFromUtf32(Convert.ToInt32(ent.Substring(2), 16));
-                            else if (ent.StartsWith("#")) rep = char.ConvertFromUtf32(int.Parse(ent.Substring(1)));
-                        }
-                        catch { }
-                        break;
-                }
-                if (rep == null) { sb.Append(s[i]); continue; }
-                sb.Append(rep);
-                i = semi;
-            }
-            return sb.ToString();
         }
 
         static object GetTask(object svc, string taskPath)

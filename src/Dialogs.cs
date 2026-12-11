@@ -55,6 +55,8 @@ namespace Lighter
             };
             Controls.Add(msg);
             Controls.Add(icon);
+            // A control does not own the font it is given: free it with the dialog.
+            Disposed += (s, e) => icon.Font.Dispose();
 
             var footer = new Panel { BackColor = p.Surface, Height = Theme.S(64), Dock = DockStyle.Bottom };
             footer.Paint += (s, e) =>
