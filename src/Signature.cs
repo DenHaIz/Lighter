@@ -55,7 +55,8 @@ namespace Lighter
                 // pointed at something outside Windows that is not a file here (a URL, a missing path), is never
                 // "system".
                 if (!PathUtil.IsLauncher(it.SignPath)) continue;
-                string cmd = it.User != null ? it.User.ExpandPath(it.Command) : it.Command;
+                var whose = it.User ?? it.RunsFor;
+                string cmd = whose != null ? whose.ExpandPath(it.Command) : it.Command;
                 bool outside;
                 string target = PathUtil.FileInArgs(cmd, out outside);
                 if (target != null)

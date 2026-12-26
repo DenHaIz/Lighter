@@ -2,137 +2,82 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Linq;
 using System.Windows.Forms;
 
 namespace Lighter
 {
-    /// <summary>A line of text that fades in whenever it changes (footer status, hints).</summary>
-    class StatusText : SkinControl
+    /// <summary>
+    /// The footer's line: what runs now. It must inform without drawing the eye, so what stays the same in it stays
+    /// still ("Downloading 2 of 5 ·"), numbers change in place, and only the rest fades over into the new words, slowly and
+    /// not more often than once in a while; steps that pass quicker are never shown.
+    /// </summary>
+    class StatusLine : SkinControl
     {
-        readonly Tweened alpha;
-        public Color? ForeOverride;
-        public TextFormatFlags Flags = TextLeft;
-        string previous = "";
+        /// <summary>Other words come no sooner than this after the last ones (ms).</summary>
+        const int Rest = 1500;
 
-        public StatusText()
-        {
-            alpha = new Tweened(Invalidate, 1f);
-        }
+        readonly Tweened turn;
+        string old = "", pending;
+        double changedAt = -1e9;
+        bool waiting;
 
-        /// <summary>Changes the text: the old one fades out as the new one fades in.</summary>
-        public void SetText(string text)
+        public StatusLine() { turn = new Tweened(Invalidate, 1f); }
+
+        /// <summary>at once: a page's own line (another page, a filter), not another step of the same work.</summary>
+        public void SetText(string text, bool atOnce = false)
         {
             text = text ?? "";
+            pending = null;
             if (text == Text) return;
-            // Mid-fade the line still mostly shows the old text: keep fading that one out.
-            if (alpha.Value >= 0.5f) previous = Text;
+            if (Anim.OnlyNumbersDiffer(text, Text)) { Text = text; Invalidate(); return; }
+            // (After an empty line there is nothing to read to the end.)
+            double wait = (atOnce || Text.Length == 0) && turn.Value >= 1 ? 0 : Math.Max(changedAt + (atOnce ? 0 : Rest) - Anim.Now, turn.Value < 1 ? 60 : 0);
+            if (wait > 0)
+            {
+                pending = text;
+                if (waiting) return;
+                waiting = true;
+                Anim.Delay((int)wait + 1, () =>
+                {
+                    waiting = false;
+                    if (pending != null && !IsDisposed) SetText(pending, atOnce);
+                });
+                return;
+            }
+            old = Text;
             Text = text;
-            alpha.Set(0);
-            alpha.To(1, 320);
+            changedAt = Anim.Now;
+            turn.Set(0);
+            turn.To(1, atOnce ? 260 : old.Length == 0 ? 360 : 620);
+        }
+
+        /// <summary>How many characters at the start are the same words in both (numbers may differ).</summary>
+        static int Same(string a, string b, out int inB)
+        {
+            string[] x = a.Split(' '), y = b.Split(' ');
+            int n = 0, la = 0;
+            inB = 0;
+            while (n < x.Length - 1 && n < y.Length - 1 && (x[n] == y[n] || Anim.OnlyNumbersDiffer(x[n], y[n]))) { la += x[n].Length + 1; inB += y[n].Length + 1; n++; }
+            return la;
         }
 
         protected override void OnPaint(PaintEventArgs e)
         {
-            Color pb = ParentBg;
-            e.Graphics.Clear(pb);
-            Color fg = ForeOverride ?? Theme.Current.TextDim;
-            float a = alpha.Value;
-            // Out, then in: the two texts never overlap.
-            if (a < 0.5f && previous.Length > 0)
-                TextDraw.DrawText(e.Graphics, previous, Font, ClientRectangle, Anim.Blend(pb, fg, 1 - a * 2), Flags);
-            if (a > 0.5f)
-                TextDraw.DrawText(e.Graphics, Text, Font, ClientRectangle, Anim.Blend(pb, fg, (a - 0.5f) * 2), Flags);
-        }
-    }
-
-    /// <summary>Animated check box drawing shared by the category list and the lists.</summary>
-    static class CheckMark
-    {
-        /// <summary>value 0..1 = how checked (animates the tick being drawn); partial = some children checked.</summary>
-        public static void Draw(Graphics g, RectangleF r, float value, bool partial, float hover, bool enabled, Color bg)
-        {
-            var p = Theme.Current;
-            var old = g.SmoothingMode;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            float on = partial ? 1f : value;
-            Color border = Anim.Blend(Anim.Blend(Anim.Blend(p.Border, p.TextDim, 0.45f), p.TextDim, hover), p.Accent, on);
-            Color fill = Anim.Blend(Anim.Blend(p.Surface, p.Hover, hover * 0.5f), p.Accent, on);
-            if (!enabled)
-            {
-                border = Anim.Blend(border, bg, 0.55f);
-                fill = Anim.Blend(fill, bg, 0.55f);
-            }
-            Theme.FillRound(g, fill, r, Theme.S(4));
-            Theme.DrawRound(g, border, r, Theme.S(4));
-            using (var pen = new Pen(enabled ? Color.White : Anim.Blend(Color.White, bg, 0.4f), Math.Max(1.6f, r.Width * 0.13f))
-                   { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
-            {
-                if (partial)
-                {
-                    float y = r.Y + r.Height / 2;
-                    g.DrawLine(pen, r.X + r.Width * 0.28f, y, r.Right - r.Width * 0.28f, y);
-                }
-                else if (value > 0.01f)
-                {
-                    // The tick is drawn on as the box fills: first stroke, then the long one.
-                    var a = new PointF(r.X + r.Width * 0.24f, r.Y + r.Height * 0.53f);
-                    var b = new PointF(r.X + r.Width * 0.43f, r.Y + r.Height * 0.71f);
-                    var c = new PointF(r.X + r.Width * 0.77f, r.Y + r.Height * 0.32f);
-                    float t1 = Math.Min(1, value / 0.4f), t2 = Math.Max(0, (value - 0.4f) / 0.6f);
-                    var b1 = new PointF(Anim.Lerp(a.X, b.X, t1), Anim.Lerp(a.Y, b.Y, t1));
-                    if (t2 <= 0) g.DrawLine(pen, a, b1);
-                    else g.DrawLines(pen, new[] { a, b, new PointF(Anim.Lerp(b.X, c.X, t2), Anim.Lerp(b.Y, c.Y, t2)) });
-                }
-            }
-            g.SmoothingMode = old;
-        }
-    }
-
-    /// <summary>
-    /// Icon glyphs drawn as shapes: centred on their actual ink (a glyph's text box is not centred
-    /// on its drawing), scaled to a given size and made heavier by an outline of the same colour.
-    /// Segoe MDL2 has a single thin weight, which looked faint inside the category tiles.
-    /// </summary>
-    static class GlyphShape
-    {
-        // Shapes centred on (0,0), keyed by glyph and size.
-        static readonly Dictionary<string, GraphicsPath> cache = new Dictionary<string, GraphicsPath>();
-
-        static GraphicsPath Get(string glyph, float ink)
-        {
-            string key = glyph + "|" + Math.Round(ink * 4);
-            GraphicsPath path;
-            if (cache.TryGetValue(key, out path)) return path;
-            path = new GraphicsPath(FillMode.Winding);
-            using (var family = new FontFamily("Segoe MDL2 Assets"))
-                path.AddString(glyph, family, 0, 100f, PointF.Empty, StringFormat.GenericTypographic);
-            var b = path.GetBounds();
-            if (b.Width > 0 && b.Height > 0)
-                using (var m = new Matrix())
-                {
-                    float k = ink / Math.Max(b.Width, b.Height);
-                    m.Scale(k, k);
-                    m.Translate(-(b.X + b.Width / 2), -(b.Y + b.Height / 2));
-                    path.Transform(m);
-                }
-            cache[key] = path;
-            return path;
-        }
-
-        /// <summary>Draws the glyph so its drawing fits a square of size ink centred on c; weight thickens the lines.</summary>
-        public static void Draw(Graphics g, string glyph, PointF c, float ink, Color color, float weight)
-        {
-            if (!Theme.HasGlyphs || string.IsNullOrEmpty(glyph)) return;
-            var path = Get(glyph, ink);
-            var state = g.Save();
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-            g.TranslateTransform(c.X, c.Y);
-            using (var b = new SolidBrush(color)) g.FillPath(b, path);
-            if (weight > 0)
-                using (var pen = new Pen(color, weight) { LineJoin = LineJoin.Round })
-                    g.DrawPath(pen, path);
-            g.Restore(state);
+            var g = e.Graphics;
+            Color bg = ParentBg, fg = Theme.Current.TextDim;
+            g.Clear(bg);
+            float t = turn.Value;
+            if (t >= 1) { TextDraw.DrawText(g, Text, Font, ClientRectangle, fg, TextLeft); return; }
+            int inNew, inOld = Same(old, Text, out inNew);
+            string head = Text.Substring(0, inNew);
+            int at = head.Length == 0 ? 0 : MeasureWidth(head + "|", Font) - MeasureWidth("|", Font);
+            if (at > Width - Theme.S(60)) { at = 0; inNew = inOld = 0; head = ""; }
+            if (head.Length > 0) TextDraw.DrawText(g, head, Font, new Rectangle(0, 0, at + Theme.S(4), Height), fg, TextLeft & ~TextFormatFlags.EndEllipsis);
+            var rest = new Rectangle(at, 0, Width - at, Height);
+            // The old goes in the first third, the new takes its time.
+            if (t < 0.36f) TextDraw.DrawText(g, old.Substring(inOld), Font, rest, Anim.Blend(fg, bg, Anim.SineInOut(t / 0.36f)), TextLeft);
+            else TextDraw.DrawText(g, Text.Substring(inNew), Font, rest, Anim.Blend(bg, fg, Anim.SineInOut((t - 0.36f) / 0.64f)), TextLeft);
         }
     }
 
@@ -142,7 +87,7 @@ namespace Lighter
     /// </summary>
     static class Shimmer
     {
-        static readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
+
         const int Period = 1500;
 
         public static Brush Make(int width, Color bg)
@@ -153,7 +98,7 @@ namespace Lighter
             float w = Math.Max(1, width);
             float band = Math.Max(Theme.S(140), w * 0.3f);
             float left = -2 * band, span = w + 4 * band;
-            float phase = Anim.EaseInOut((clock.ElapsedMilliseconds % Period) / (float)Period);
+            float phase = Anim.EaseInOut((float)(Anim.FrameNow % Period) / Period);
             float c = -band + phase * (w + 2 * band);
             var brush = new LinearGradientBrush(new RectangleF(left, 0, span, 1), bar, bar, 0f);
             brush.InterpolationColors = new ColorBlend
@@ -195,10 +140,9 @@ namespace Lighter
             Anim.Frame(key, () =>
             {
                 if (c.IsDisposed || !loading()) return false;
-                if (c.Visible) c.Invalidate();
+                if (Anim.Shown(c)) c.Invalidate();
                 return true;
             });
         }
     }
-
 }

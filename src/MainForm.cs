@@ -1,240 +1,173 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Linq;
-using System.Threading;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
 namespace Lighter
 {
-    class MainForm : Form
+    class MainForm : Form, IHost
     {
-        const int TabStartup = 0, TabTasks = 1, TabServices = 2, TabProcs = 3;
-        const int FilterThirdParty = 0, FilterUnsigned = 1, FilterAll = 2;
+        public static readonly int ShowMessage = RegisterWindowMessage(Program.Instance + ".Show");
 
-        readonly Panel root = new BufferedPanel(), header = new BufferedPanel(), toolbar = new BufferedPanel();
-        readonly Panel content = new BufferedPanel(), listHost = new BufferedPanel(), footer = new BufferedPanel();
+        readonly Panel root = new BufferedPanel(), header = new BufferedPanel(), content = new BufferedPanel();
+        readonly Panel pageHost = new BufferedPanel(), footer = new BufferedPanel();
         readonly TabBar tabBar = new TabBar();
-        readonly Segmented themeSwitch, filter;
-        readonly FlatButton btnLang, btnUser;
-        readonly ToolTip tip = new ToolTip();
-        readonly LoadingBar loadBar = new LoadingBar();
-        readonly FlatButton btnEnable, btnDisable, btnDelete, btnKill, btnOpen, btnRefresh, btnBackup;
-        readonly SearchBox search = new SearchBox();
-        readonly StatusText status = new StatusText();
+        readonly FlatButton btnStop, btnNotice;
+        readonly MenuButton btnMenu = new MenuButton();
+        readonly MenuPanel menu = new MenuPanel();
+        readonly SoftTip tip = new SoftTip();
+        readonly TaskBar taskBar = new TaskBar();
+        /// <summary>Running jobs, oldest first: the footer shows the newest.</summary>
+        readonly List<Activity> tasks = new List<Activity>();
+        /// <summary>A job of this run (since the bar last started) failed or was stopped: no tick at the end.</summary>
+        bool runFailed, runStopped;
+        /// <summary>When the bar's run started: a long one that ends in the background flashes the taskbar button.</summary>
+        DateTime runSince;
+        readonly System.Windows.Forms.Timer footerTimer = new System.Windows.Forms.Timer { Interval = 200 };
+        readonly StatusLine status = new StatusLine();
         readonly Toast toast = new Toast();
-        readonly ThemedListView lvStartup, lvTasks, lvServices, lvProcs;
-        readonly ThemedListView[] lists;
-        readonly ContextMenuStrip menuAutorun = new ContextMenuStrip(), menuProc = new ContextMenuStrip(), menuUser = new ContextMenuStrip();
-        readonly ToolStripMenuItem miEnable, miDisable, miDelete, miOpen, miCopy, miKill, miProcOpen, miProcCopy;
-        readonly System.Windows.Forms.Timer searchDebounce = new System.Windows.Forms.Timer { Interval = 200 };
-        readonly Dictionary<string, Bitmap> icons = new Dictionary<string, Bitmap>(StringComparer.OrdinalIgnoreCase);
-
-        List<AutorunItem> startup = new List<AutorunItem>(), tasks = new List<AutorunItem>(), services = new List<AutorunItem>();
-        List<ProcInfo> procs = new List<ProcInfo>();
-        bool loading, firstLoad = true, buttonsQueued, compactTheme;
-        int currentTab, titleWidth;
-        string[] themeTexts = { "", "" };
-        /// <summary>Only this user's entries (null = everyone's). Applies to all autorun tabs.</summary>
-        string userFilter;
-        // Lists are rebuilt only when shown: a hidden list just remembers that its data changed.
-        readonly bool[] dirty = new bool[4];
+        readonly AutorunPage startupPage, tasksPage, servicesPage;
+        readonly ProcessPage processPage;
+        readonly BackupPage backupPage;
+        readonly ListPage[] pages;
+        int currentTab;
+        int titleWidth;
+        bool instantTab;
+        public int StartTab;
 
         static int S(int v) { return Theme.S(v); }
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern int RegisterWindowMessage(string name);
 
         public MainForm()
         {
             Font = Theme.UiFont;
             AutoScaleMode = AutoScaleMode.None;
             StartPosition = FormStartPosition.CenterScreen;
-            // Never larger than the screen (1366×768, or 150 % scaling on a 1080p screen): the footer and
-            // toasts would end up under the taskbar.
-            var work = Screen.FromPoint(Cursor.Position).WorkingArea;
-            int frameW = SystemInformation.FrameBorderSize.Width * 2 + S(16);
-            int frameH = SystemInformation.CaptionHeight + SystemInformation.FrameBorderSize.Height * 2 + S(16);
-            MinimumSize = new Size(Math.Min(S(980), work.Width), Math.Min(S(620), work.Height));
-            ClientSize = new Size(Math.Min(S(1180), work.Width - frameW), Math.Min(S(720), work.Height - frameH));
+            // Never larger than the screen (1080p at 150 %, a 1366×768 laptop): the footer would be under the taskbar.
+            var room = Screen.FromPoint(MousePosition).WorkingArea.Size;
+            var frame = SizeFromClientSize(Size.Empty);
+            // (Before anything is made: the first size of everything is then already the right one.)
+            var first = new Size(Math.Min(S(1180), room.Width - frame.Width), Math.Min(S(720), room.Height - frame.Height));
+            MinimumSize = new Size(Math.Min(S(820), room.Width), Math.Min(S(520), room.Height));
+            ClientSize = first;
+            Theme.SetZoom(ZoomFor(first));
+            Font = Theme.UiFont;
             KeyPreview = true;
             DoubleBuffered = true;
+            // One paint buffer for everything, as large as the screen. The default (225 x 96) made every larger control
+            // create and free a picture of its own size on every frame: megabytes sixty times a second.
+            FitBuffer();
             Icon = Logo.AppIcon;
             Opacity = 0;
 
-            // ----- header: brand, tabs, language and theme switches -----
-            // Texts are set in ApplyLanguage(); constructors only get placeholders.
+            // ----- header: brand, tabs, menu -----
             header.Dock = DockStyle.Top;
-            header.Height = S(60);
+            header.Height = S(56);
             header.Paint += PaintHeader;
             tabBar.Height = header.Height;
-            tabBar.AddTab("", "\uE7E8");
-            tabBar.AddTab("", "\uE787");
-            tabBar.AddTab("", "\uE90F");
-            tabBar.AddTab("", "\uE9D9");
+            tabBar.AddTab("", "@power");
+            tabBar.AddTab("", "@clock");
+            tabBar.AddTab("", "@settings");
+            tabBar.AddTab("", "@pulse");
+            tabBar.AddTab("", "@history");
             tabBar.SelectedIndexChanged += (s, e) => OnTabChanged();
-            themeSwitch = new Segmented(new[] { "", "" }, new[] { "\uE708", "\uE706" }, Theme.Current.IsDark ? 0 : 1);
-            themeSwitch.SelectedIndexChanged += (s, e) => OnThemeChanged();
-            btnLang = new FlatButton("", "\uE774");
-            btnLang.Click += (s, e) => OnLanguageClick();
+            // What starts by itself, what runs now, what was taken away.
+            tabBar.Arrange(new[] { 0, 1, 2 }, new[] { 3 }, new[] { 4 });
+            btnMenu.Click += (s, e) => ShowMenu();
+            menu.Rows = MenuRows;
+            menu.Button = btnMenu;
+            menu.Room = () => new Rectangle(Side + S(12), header.Bottom + S(2), Math.Max(S(300), header.Width - Side * 2 - S(24)), root.ClientSize.Height - header.Bottom - S(12));
+            menu.Closed += () => btnMenu.Open = false;
             header.Controls.Add(tabBar);
-            header.Controls.Add(btnLang);
-            header.Controls.Add(themeSwitch);
+            header.Controls.Add(btnMenu);
             header.Resize += (s, e) => LayoutHeader();
 
-            loadBar.Dock = DockStyle.Top;
-            loadBar.Height = S(2);
-
-            // ----- toolbar -----
-            toolbar.Dock = DockStyle.Top;
-            toolbar.Height = S(60);
-            filter = new Segmented(new[] { "", "", "" }, new[] { "", "", "" }, FilterThirdParty);
-            filter.SelectedIndexChanged += (s, e) => Rerender(200);
-            btnUser = new FlatButton("", "\uE77B");
-            btnUser.Click += (s, e) => ShowUserMenu();
-            btnEnable = new FlatButton("", "\uE768");
-            btnDisable = new FlatButton("", "\uE769");
-            btnDelete = new FlatButton("", "\uE74D", ButtonKind.Danger);
-            btnKill = new FlatButton("", "\uE71A", ButtonKind.Danger);
-            btnOpen = new FlatButton("", "\uE838");
-            btnRefresh = new FlatButton("", "\uE72C");
-            btnEnable.Click += (s, e) => DoToggle(true);
-            btnDisable.Click += (s, e) => DoToggle(false);
-            btnDelete.Click += (s, e) => DoDelete();
-            btnKill.Click += (s, e) => DoKill();
-            btnOpen.Click += (s, e) => DoOpen();
-            btnRefresh.Click += (s, e) => Reload();
-            search.TextChanged += (s, e) => { searchDebounce.Stop(); searchDebounce.Start(); };
-            searchDebounce.Tick += (s, e) =>
+            // ----- pages: not docked (docking skips hidden controls); sized by hand -----
+            startupPage = new AutorunPage(this, AutorunTab.Startup);
+            tasksPage = new AutorunPage(this, AutorunTab.Tasks);
+            servicesPage = new AutorunPage(this, AutorunTab.Services);
+            processPage = new ProcessPage(this);
+            backupPage = new BackupPage(this);
+            pages = new ListPage[] { startupPage, tasksPage, servicesPage, processPage, backupPage };
+            foreach (var p in pages)
             {
-                searchDebounce.Stop();
-                Rerender(160);
-            };
-            foreach (Control c in new Control[] { filter, btnUser, btnEnable, btnDisable, btnDelete, btnKill, btnOpen, btnRefresh, search })
-                toolbar.Controls.Add(c);
-            toolbar.Resize += (s, e) => LayoutToolbar();
-
-            // ----- menus -----
-            miEnable = AddMenuItem(menuAutorun, "\uE768", false, (s, e) => DoToggle(true));
-            miDisable = AddMenuItem(menuAutorun, "\uE769", false, (s, e) => DoToggle(false));
-            miDelete = AddMenuItem(menuAutorun, "\uE74D", true, (s, e) => DoDelete());
-            menuAutorun.Items.Add(new ToolStripSeparator());
-            miOpen = AddMenuItem(menuAutorun, "\uE838", false, (s, e) => DoOpen());
-            miCopy = AddMenuItem(menuAutorun, "\uE8C8", false, (s, e) => DoCopy());
-            miKill = AddMenuItem(menuProc, "\uE71A", true, (s, e) => DoKill());
-            menuProc.Items.Add(new ToolStripSeparator());
-            miProcOpen = AddMenuItem(menuProc, "\uE838", false, (s, e) => DoOpen());
-            miProcCopy = AddMenuItem(menuProc, "\uE8C8", false, (s, e) => DoCopy());
-            SetupMenu(menuAutorun);
-            SetupMenu(menuProc);
-            SetupMenu(menuUser);
-
-            // ----- lists -----
-            var autorunWidths = new[] { 230, 130, 190, 120, 290, 220 };
-            var autorunWeights = new[] { 0.19f, 0.13f, 0.16f, 0.1f, 0.24f, 0.18f };
-            var autorunMins = new[] { 150, 120, 120, 90, 150, 130 };
-            lvStartup = MakeList(autorunWidths, 1, menuAutorun, autorunWeights, autorunMins);
-            lvTasks = MakeList(autorunWidths, 1, menuAutorun, autorunWeights, autorunMins);
-            lvServices = MakeList(autorunWidths, 1, menuAutorun, autorunWeights, autorunMins);
-            lvProcs = MakeList(new[] { 230, 80, 120, 210, 120, 320 }, 4, menuProc,
-                new[] { 0.2f, 0.07f, 0.1f, 0.2f, 0.1f, 0.33f }, new[] { 150, 60, 90, 120, 90, 160 });
-            lvProcs.Numeric = new[] { false, true, true, false, false, false };
-            lvProcs.SortColumn = 2;
-            lvProcs.SortDesc = true;
-            lists = new[] { lvStartup, lvTasks, lvServices, lvProcs };
-            lvStartup.Visible = true;
-
-            listHost.Dock = DockStyle.Fill;
-            listHost.Padding = new Padding(1);
-            listHost.Resize += (s, e) =>
-            {
-                foreach (var lv in lists) lv.Bounds = listHost.DisplayRectangle;
-            };
+                p.Visible = p == startupPage;
+                pageHost.Controls.Add(p);
+            }
+            pageHost.Dock = DockStyle.Fill;
+            pageHost.Resize += (s, e) => PlacePages();
             content.Dock = DockStyle.Fill;
-            content.Padding = new Padding(S(16), 0, S(16), S(4));
-            content.Controls.Add(listHost);
+            content.Controls.Add(pageHost);
 
             // ----- footer -----
             footer.Dock = DockStyle.Bottom;
-            footer.Height = S(40);
+            footer.Height = S(FooterH);
             status.SetBounds(S(18), 0, S(700), footer.Height);
-            btnBackup = new FlatButton("", "\uE81C", ButtonKind.Ghost);
-            btnBackup.SetBaseHeight(32);
-            btnBackup.Click += (s, e) => OpenBackupFolder();
+            // What the person should look at: entries that were not there last time.
+            btnNotice = new FlatButton("", "@megaphone", ButtonKind.Ghost);
+            btnNotice.SetBaseHeight(36);
+            btnNotice.Tint = () => Theme.Current.Warning;
+            btnNotice.Visible = false;
+            btnNotice.Click += (s, e) => NoticeClicked();
             footer.Controls.Add(status);
-            footer.Controls.Add(btnBackup);
+            footer.Controls.Add(btnNotice);
+            taskBar.Size = new Size(S(150), S(28));
+            taskBar.Source = () => Current;
+            footer.Controls.Add(taskBar);
+            // Stops the running job (a hung one too); shown only while that job can be stopped.
+            taskBar.SeenChanged += LayoutFooter;
+            btnStop = new FlatButton("", "@close", ButtonKind.Danger);
+            btnStop.VisibleChanged += (s, e) => LayoutFooter();
+            btnStop.SetBaseHeight(36);
+            btnStop.Font = Theme.UiBold;
+            btnStop.Visible = false;
+            btnStop.Click += (s, e) =>
+            {
+                var a = Current;
+                if (a != null) a.AskCancel();
+                UpdateStatus();
+            };
+            footer.Controls.Add(btnStop);
             footer.Resize += (s, e) => LayoutFooter();
+            // The status line follows the running job's stage a few times a second; StatusLine smooths the changes.
+            footerTimer.Tick += (s, e) => UpdateStatus();
 
             // Docking: later-added controls are docked first (outermost).
             root.Dock = DockStyle.Fill;
             root.Controls.Add(content);
             root.Controls.Add(footer);
-            root.Controls.Add(toolbar);
-            root.Controls.Add(loadBar);
             root.Controls.Add(header);
             root.Controls.Add(toast);
-            root.Resize += (s, e) => toast.Reposition(ToastAnchor());
+            root.Controls.Add(menu);
+            root.Resize += (s, e) => { toast.Reposition(ToastAnchor()); menu.Close(); };
+            Deactivate += (s, e) => menu.Close();
             Controls.Add(root);
+
+            Inventory.Changed += OnInventory;
 
             ApplyTheme();
             ApplyLanguage();
-            UpdateButtons();
         }
 
-        // ---------- construction helpers ----------
+        public Form Window { get { return this; } }
 
-        ThemedListView MakeList(int[] widths, int dotColumn, ContextMenuStrip menu, float[] weights, int[] mins)
+        static void FitBuffer()
         {
-            // Not docked: docking skips hidden controls, and a hidden list must already have its real
-            // size so it can be filled in the background and shown without any relayout.
-            var lv = new ThemedListView
-            {
-                Bounds = listHost.DisplayRectangle,
-                Visible = false,
-                Icons = icons,
-                DotColumn = dotColumn,
-                ContextMenuStrip = menu,
-                ColumnWeights = weights,
-                ColumnMins = mins,
-                Loading = true,
-            };
-            foreach (int w in widths) lv.Columns.Add("", S(w));
-            lv.SelectedIndexChanged += (s, e) => QueueUpdateButtons();
-            lv.KeyDown += ListKeyDown;
-            lv.ItemActivate += (s, e) => DoOpen();
-            listHost.Controls.Add(lv);
-            return lv;
-        }
-
-        static ToolStripMenuItem AddMenuItem(ContextMenuStrip menu, string glyph, bool danger, EventHandler click)
-        {
-            var mi = new ToolStripMenuItem { Tag = new MenuTag { Glyph = glyph, Danger = danger } };
-            mi.Click += click;
-            menu.Items.Add(mi);
-            return mi;
-        }
-
-        void SetupMenu(ContextMenuStrip menu)
-        {
-            menu.Renderer = new ThemedRenderer();
-            menu.Font = Theme.UiFont;
-            menu.Padding = new Padding(0, S(4), 0, S(4));
-            menu.Opening += (s, e) =>
-            {
-                if (menu != menuUser) UpdateButtons();
-                foreach (ToolStripItem item in menu.Items)
-                    if (item is ToolStripMenuItem) item.Padding = new Padding(S(20), S(4), 0, S(4));
-                menu.Opacity = 0;
-            };
-            menu.Opened += (s, e) => Anim.Run(menu, 160, t => menu.Opacity = t);
+            BufferedGraphicsManager.Current.MaximumBuffer = new Size(SystemInformation.VirtualScreen.Width + 1, SystemInformation.VirtualScreen.Height + 1);
         }
 
         void PaintHeader(object sender, PaintEventArgs e)
         {
             var g = e.Graphics;
-            int size = S(36);
-            Logo.DrawSharp(g, S(18), (header.Height - size) / 2, size);
+            int size = S(30);
+            Logo.DrawSharp(g, Side + S(18), (header.Height - size) / 2, size);
             const TextFormatFlags flags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding;
-            TextDraw.DrawText(g, "Lighter", Theme.TitleFont, new Rectangle(S(64), 0, titleWidth, header.Height), Theme.Current.Text, flags);
+            TextDraw.DrawText(g, "Lighter", Theme.TitleFont, new Rectangle(Side + S(58), 0, titleWidth, header.Height), Theme.Current.Text, flags);
         }
 
         // ---------- language ----------
@@ -245,67 +178,22 @@ namespace Lighter
             b.Width = b.PreferredWidth;
         }
 
-        static void SetColumns(ThemedListView lv, params string[] names)
-        {
-            for (int i = 0; i < names.Length; i++) lv.Columns[i].Text = names[i];
-        }
-
-        /// <summary>Puts every visible string into the current language and re-lays out what changed width.</summary>
         void ApplyLanguage()
         {
             Text = L.T("Lighter — автозагрузка Windows", "Lighter — Windows startup manager");
-            tabBar.SetTabText(TabStartup, L.T("Автозагрузка", "Startup"));
-            tabBar.SetTabText(TabTasks, L.T("Планировщик", "Scheduler"));
-            tabBar.SetTabText(TabServices, L.T("Службы", "Services"));
-            tabBar.SetTabText(TabProcs, L.T("Процессы", "Processes"));
-            themeTexts = new[] { L.T("Тёмная", "Dark"), L.T("Светлая", "Light") };
-            themeSwitch.SetTexts(themeTexts);
-            compactTheme = false;
-            tip.SetToolTip(themeSwitch, L.T("Тема оформления", "Theme"));
-            SetButton(btnLang, L.En ? "EN" : "RU");
-            tip.SetToolTip(btnLang, L.T("Язык интерфейса: русский. Switch to English", "Interface language: English. Переключить на русский"));
-
-            filter.SetTexts(new[] { L.T("Сторонние", "Third-party"), L.T("Без подписи", "Unsigned"), L.T("Все", "All") });
-            tip.SetToolTip(filter, L.T("Сторонние — без компонентов Windows (подписанных Microsoft).\nБез подписи — файлы без действительной цифровой подписи: их стоит проверить.",
-                "Third-party: without Windows components (signed by Microsoft).\nUnsigned: files without a valid digital signature, worth a look."));
-            tip.SetToolTip(btnUser, L.T("Показать записи только одного пользователя этого ПК", "Show the entries of one user of this PC only"));
-            tip.SetToolTip(btnEnable, L.T("Включить запуск (Пробел)", "Turn startup on (Space)"));
-            tip.SetToolTip(btnDisable, L.T("Отключить запуск, не удаляя запись (Пробел)", "Turn startup off without deleting the entry (Space)"));
-            tip.SetToolTip(btnDelete, L.T("Удалить запись, сначала сохранив резервную копию (Del)", "Delete the entry after saving a backup copy (Del)"));
-            tip.SetToolTip(btnKill, L.T("Завершить выбранные процессы (Del)", "End the selected processes (Del)"));
-            tip.SetToolTip(btnOpen, L.T("Показать файл в Проводнике", "Show the file in Explorer"));
-            tip.SetToolTip(btnRefresh, L.T("Перечитать все списки (F5)", "Reload all lists (F5)"));
-            SetButton(btnBackup, L.T("Резервные копии", "Backups"));
-            tip.SetToolTip(btnBackup, L.T("Папка с копиями удалённых записей", "The folder with copies of deleted entries"));
-            UpdateSearchCue();
-            UpdateUserButton();
-
-            miEnable.Text = L.T("Включить", "Enable");
-            miDisable.Text = L.T("Отключить", "Disable");
-            miDelete.Text = L.T("Удалить", "Delete");
-            miOpen.Text = miProcOpen.Text = L.T("Открыть расположение файла", "Show file in Explorer");
-            miCopy.Text = L.T("Копировать команду", "Copy command");
-            miKill.Text = L.T("Завершить процесс", "End process");
-            miProcCopy.Text = L.T("Копировать путь", "Copy path");
-
-            string[] autorunCols =
-            {
-                L.T("Имя", "Name"), L.T("Состояние", "Status"), L.T("Издатель (подпись)", "Publisher (signature)"),
-                L.T("Пользователь", "User"), L.T("Команда", "Command"), L.T("Расположение", "Location")
-            };
-            foreach (var lv in new[] { lvStartup, lvTasks, lvServices }) SetColumns(lv, autorunCols);
-            SetColumns(lvProcs, L.T("Имя", "Name"), "PID", L.T("Память, МБ", "Memory, MB"), L.T("Издатель", "Publisher"),
-                L.T("Автозапуск", "Autostart"), L.T("Путь", "Path"));
-
-            if (!firstLoad)
-            {
-                // Status, signature and location texts are built per row: rebuild the visible list now, the rest on demand.
-                MarkAllDirty();
-                RenderCurrent();
-            }
-            foreach (var lv in lists) lv.Invalidate();
+            tabBar.SetTabText(0, L.T("Автозагрузка", "Startup"));
+            tabBar.SetTabText(1, L.T("Планировщик", "Scheduler"));
+            tabBar.SetTabText(2, L.T("Службы", "Services"));
+            tabBar.SetTabText(3, L.T("Процессы", "Processes"));
+            tabBar.SetTabText(4, L.T("Копии", "Backups"));
+            btnMenu.Text = L.T("Меню", "Menu");
+            tip.SetToolTip(btnMenu, L.T("Язык, тема, размер, отчёт", "Language, theme, size, report"));
+            if (menu.IsOpen) menu.Refresh();
+            ShowNotice();
+            SetButton(btnStop, L.T("Прервать", "Stop"));
+            tip.SetToolTip(btnStop, L.T("Остановить то, что выполняется сейчас (например, если зависло)", "Stop what is running now (for example, if it hangs)"));
+            foreach (var p in pages) p.ApplyLanguage();
             LayoutHeader();
-            LayoutToolbar();
             LayoutFooter();
             UpdateStatus();
         }
@@ -326,24 +214,121 @@ namespace Lighter
         {
             var p = Theme.Current;
             BackColor = p.Bg;
-            foreach (Control c in new Control[] { root, header, toolbar, content, footer, loadBar })
+            foreach (Control c in new Control[] { root, header, content, pageHost, footer })
                 c.BackColor = p.Bg;
-            listHost.BackColor = p.Border;
-            search.ApplyTheme();
-            foreach (var lv in lists) lv.ApplyTheme();
+            foreach (var page in pages) page.ApplyTheme();
             if (IsHandleCreated) Theme.ApplyTitleBar(Handle);
             root.Invalidate(true);
         }
 
-        void OnThemeChanged()
+        void OnThemeClick()
         {
-            // Let the switch finish sliding, then cross-fade the whole window into the new palette.
-            Anim.Delay(280, () => Transition.CrossFade(root, () =>
+            Transition.CrossFade(root, () =>
             {
-                Theme.Current = themeSwitch.SelectedIndex == 0 ? Theme.Dark : Theme.Light;
+                Theme.Current = Theme.Current.IsDark ? Theme.Light : Theme.Dark;
                 Theme.Save();
                 ApplyTheme();
-            }, 380));
+            }, 340);
+        }
+
+        // ---------- the menu ----------
+
+        void SetSize(int size)
+        {
+            Settings.UiSize = size;
+            Settings.Save();
+            float z = ZoomFor(ClientSize);
+            if (Math.Abs(z - Theme.Zoom) > 0.001f)
+            {
+                Transition.FinishAll();
+                Grow(z);
+            }
+            if (size > 0 && z < size / 100f - 0.01f)
+                ShowToast(L.T("Крупнее в этом окне не помещается — увеличьте окно", "Larger does not fit this window — make it bigger"), ToastKind.Info);
+        }
+
+        List<MenuRow> MenuRows()
+        {
+            var line = new MenuRow { Line = true };
+            return new List<MenuRow>
+            {
+                new MenuRow { Key = "lang", Glyph = "@globe", Text = L.T("Язык", "Language"), Options = new[] { "Русский", "English" }, Picked = () => L.En ? 1 : 0, Pick = i => OnLanguageClick() },
+                new MenuRow { Key = "theme", Glyph = Theme.Current.IsDark ? "@moon" : "@sun", Text = L.T("Тема", "Theme"), Options = new[] { L.T("Тёмная", "Dark"), L.T("Светлая", "Light") }, Picked = () => Theme.Current.IsDark ? 0 : 1, Pick = i => OnThemeClick() },
+                new MenuRow { Key = "size", Glyph = "@text", Text = L.T("Размер интерфейса, %", "Interface size, %"), Below = true, Options = Settings.UiSizes.Select(z => z == 0 ? L.T("Авто", "Auto") : z.ToString()).ToArray(),
+                    Picked = () => Math.Max(0, Array.IndexOf(Settings.UiSizes, Settings.UiSize)), Pick = i => SetSize(Settings.UiSizes[i]) },
+                line,
+                new MenuRow { Key = "report", Glyph = "@report", Text = L.T("Сохранить отчёт", "Save a report"), Do = () => Report.Ask(this) },
+                new MenuRow { Key = "folder", Glyph = "@folder", Text = L.T("Открыть папку копий", "Open the backup folder"), Do = OpenBackups },
+                line,
+                new MenuRow { Key = "news", Glyph = "@info", Text = L.T("Что нового в ", "What's new in ") + "Lighter " + typeof(MainForm).Assembly.GetName().Version.ToString(3), Do = ShowNews },
+            };
+        }
+
+        void ShowNews() { NewsForm.ShowFor(this); }
+
+        void OpenBackups()
+        {
+            try
+            {
+                Backup.EnsureDir();
+                Places.ShowFile(this, Backup.Dir);
+            }
+            catch (Exception ex) { ShowToast(L.T("Не удалось открыть папку: ", "Could not open the folder: ") + ex.Message, ToastKind.Error); }
+        }
+
+        void ShowMenu()
+        {
+            menu.Toggle();
+            btnMenu.Open = menu.IsOpen;
+        }
+
+        // ---------- entries that were not there last time (footer, amber) ----------
+
+        /// <summary>New data: the open tab fades into it by itself, the others are filled one by one while nothing moves, so they open ready.</summary>
+        void OnInventory(bool onlyProcs)
+        {
+            if (IsDisposed) return;
+            if (!onlyProcs) ShowNotice();
+            UpdateStatus();
+            int wait = 700;
+            foreach (var p in pages)
+            {
+                var page = p;
+                if (page.Visible) continue;
+                Anim.WhenStill(wait, () => { if (!IsDisposed && !page.Visible) page.CatchUp(); });
+                wait += 250;
+            }
+        }
+
+        void ShowNotice()
+        {
+            int n = Inventory.Fresh;
+            if (n > 0)
+            {
+                SetButton(btnNotice, L.T("Новых записей: ", "New entries: ") + n);
+                tip.SetToolTip(btnNotice, L.T("Появились в автозапуске с прошлого раза. Нажмите, чтобы посмотреть", "Appeared in startup since last time. Click to see them"));
+            }
+            bool show = n > 0;
+            if (show != btnNotice.Visible)
+            {
+                btnNotice.Visible = show;
+                if (show) btnNotice.Appear();
+            }
+            LayoutFooter();
+        }
+
+        void NoticeClicked()
+        {
+            Inventory.Fresh = 0;
+            var with = new[] { startupPage, tasksPage, servicesPage }.Where(p => p.HasNew).ToArray();
+            foreach (var p in with) if (!p.Visible) p.ShowNew();
+            if (with.Length > 0)
+            {
+                int tab = with.Contains(pages[currentTab]) ? currentTab : Array.IndexOf(pages, with[0]);
+                OpenTab(tab);
+                ((AutorunPage)pages[tab]).ShowNew();
+            }
+            ShowNotice();
         }
 
         // ---------- window lifetime ----------
@@ -351,10 +336,11 @@ namespace Lighter
         protected override void OnLoad(EventArgs e)
         {
             base.OnLoad(e);
-            // Create every list window now, so the first switch to a tab does no setup work mid-animation.
-            foreach (var lv in lists)
+            // Create every page's window now: background loads post back to them even while hidden.
+            foreach (var p in pages) p.CreateControl();
+            foreach (var p in pages)
             {
-                IntPtr unused = lv.Handle;
+                IntPtr unused = p.Handle;
             }
         }
 
@@ -364,73 +350,297 @@ namespace Lighter
             Theme.ApplyTitleBar(Handle);
         }
 
+        [DllImport("user32.dll")]
+        static extern bool ShowWindow(IntPtr window, int how);
+
+        /// <summary>Brings the window up from the taskbar the way it was: a maximised one stays maximised.</summary>
+        void Unminimise()
+        {
+            if (WindowState == FormWindowState.Minimized) ShowWindow(Handle, 9 /* SW_RESTORE */);
+            Activate();
+        }
+
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
-            // The first opacity change composes the layered window once, which is slow: pay for it
-            // (and for the first paint) before the clock starts.
-            Opacity = 0.01;
-            WindowFx.PaintNow(this);
-            Anim.Run(this, 280, t => Opacity = 0.01 + 0.99 * t, () =>
+            if (StartTab > 0)
             {
-                WindowFx.EndFade(this);
-                // Loading starts once the window is in: results landing mid-fade made it stutter.
-                Reload();
+                // Opened on another tab (/tab:N): switch before the window appears, no transition.
+                instantTab = true;
+                tabBar.SelectedIndex = StartTab;
+                instantTab = false;
+            }
+            // The first tab starts its work once the window is in: results landing mid-fade made it stutter.
+            FadeIn(() =>
+            {
+                pages[currentTab].Activate();
+                Inventory.Load(this, this);
             });
-            lvStartup.Focus();
         }
 
-        // ---------- layout and zoom ----------
+        /// <summary>
+        /// Every tab is built and painted once off-screen before the window shows: on the first visit that work
+        /// (window handles, code compiled on first use) held the switch for a tenth of a second.
+        /// </summary>
+        void Warm()
+        {
+            foreach (var p in pages)
+            {
+                if (p.Visible) continue;
+                Fresh(p);
+                p.SendToBack();
+                p.Visible = true;
+                var picture = GdiBitmap.Snap(p);
+                if (picture != null) picture.Dispose();
+                p.Visible = false;
+            }
+        }
+
+        void FadeIn(Action done = null)
+        {
+            Warm();
+            // The first opacity change composes the layered window once, which is slow: pay for it
+            // (and for the first paint) before the clock starts.
+            WindowFx.Fade(this, 0.01);
+            WindowFx.PaintNow(this);
+            Anim.Run(this, 230, t => WindowFx.Fade(this, 0.01 + 0.99 * t), () =>
+            {
+                WindowFx.EndFade(this);
+                if (done != null) done();
+            });
+        }
+
+        /// <summary>A dialog holds this window: Windows switches it off, and Enabled does not know of it.</summary>
+        bool DialogOpen { get { return IsHandleCreated && !IsWindowEnabled(Handle); } }
+        [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr h);
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            // (A switch turned a moment ago: the change waits for its knob, not for the next run.)
+            foreach (var p in new[] { startupPage, tasksPage, servicesPage }) if (e.CloseReason == CloseReason.UserClosing) p.Finish(); else p.Settle();
+            base.OnFormClosing(e);
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == 0x7E /* WM_DISPLAYCHANGE */) { FitBuffer(); FitZoom(); }
+            if (m.Msg == ShowMessage && ShowMessage != 0)
+            {
+                // wParam 1..5 also opens that tab (Lighter.exe /tab:N while a copy runs).
+                Unminimise();
+                int tab = m.WParam.ToInt32();
+                if (tab >= 1 && tab <= pages.Length && !DialogOpen) tabBar.SelectedIndex = tab - 1;
+                return;
+            }
+            base.WndProc(ref m);
+        }
+
+        // ---------- layout ----------
 
         /// <summary>
-        /// The interface grows with the window: zoom 1 at the default size, up to Theme.MaxZoom.
-        /// Steps of 0.1 with a little hysteresis, so dragging the border does not flip between two steps.
+        /// Free space at either side: on a wide window the content stays a column of a comfortable width in the middle,
+        /// with the header and the footer in line with it.
+        /// </summary>
+        int Side { get { return Math.Max(0, (root.ClientSize.Width - S(2200)) / 2); } }
+
+        void PlacePages()
+        {
+            var r = pageHost.ClientRectangle;
+            r.Inflate(-Side, 0);
+            foreach (var p in pages) if (p.Visible || !Page.Dragged && !Page.Jump) p.Bounds = r;
+        }
+
+        /// <summary>
+        /// The size picked in the menu, as long as the layout fits the window at it. Otherwise the window itself decides, and
+        /// only it (not the screen it is on): a window of medium size is written small and holds much, a whole Full HD or
+        /// 2K screen gets larger letters, a 4K one larger still. In steps of 5 %, with a little play at each, so that a few
+        /// pixels more or less change nothing.
         /// </summary>
         float ZoomFor(Size client)
         {
-            float raw = Math.Min(client.Width / (1180f * Theme.Dpi), client.Height / (720f * Theme.Dpi));
-            float step = (float)Math.Floor(raw * 10 + 0.0001f) / 10;
-            step = Math.Max(1f, Math.Min(Theme.MaxZoom, step));
-            float now = Theme.Zoom;
-            if (step > now && raw < step + 0.02f && step - now < 0.11f) return now;
-            if (step < now && raw > now - 0.03f) return now;
-            return step;
+            float w = client.Width / Theme.Dpi, h = client.Height / Theme.Dpi, fit = Math.Min(w / 880, h / 500);
+            if (Settings.UiSize > 0) return Math.Max(Theme.MinZoom, Math.Min(Settings.UiSize / 100f, Down(fit)));
+            float raw = Math.Min(AutoZoom(w, h), fit), now = Theme.Zoom;
+            // A maximised window never gets less than the usual size: there is nothing larger to make of it.
+            if (WindowState == FormWindowState.Maximized) raw = Math.Max(raw, Math.Min(1, fit));
+            float step = (float)Math.Round(raw * 20) / 20;
+            if (Math.Abs(step - now) < 0.051f && Math.Abs(raw - now) < 0.032f) step = now;
+            return Math.Max(Theme.MinZoom, Math.Min(Theme.MaxZoom, step));
         }
 
+        /// <summary>The size for a window of so many design pixels: 0.95 for the usual one of 1180 × 720, 1.2 for all of a 2K screen at 125 %.</summary>
+        internal static float AutoZoom(float w, float h)
+        {
+            float over = Math.Min(w / 1180, h / 720) - 1;
+            return 0.95f + over * (over > 0 ? 0.5f : 0.6f);
+        }
+
+        static float Down(float zoom) { return (float)Math.Floor(zoom * 100 + 0.001f) / 100; }
+
+        protected override void OnResizeBegin(EventArgs e) { base.OnResizeBegin(e); Page.Dragged = true; }
+
+        /// <summary>
+        /// What comes out is put on the screen as one picture. While the border is dragged the letters keep their size and only
+        /// the places follow: a change of size in the middle made everything leap. It comes when the border is let go
+        /// (<see cref="OnResizeEnd"/>), or at once when the window goes to the whole screen and back.
+        /// </summary>
         protected override void OnResize(EventArgs e)
         {
-            base.OnResize(e);
-            if (WindowState == FormWindowState.Minimized || ClientSize.Width < 10 || lists == null) return;
-            float z = ZoomFor(ClientSize);
-            if (Math.Abs(z - Theme.Zoom) > 0.001f) ApplyZoom(z);
+            if (pages == null || !IsHandleCreated) { base.OnResize(e); return; }
+            // On the way to the taskbar the window has no size at all: the pages are not laid out for that.
+            if (WindowState == FormWindowState.Minimized || ClientSize.Width < 10) return;
+            bool jump = !Page.Dragged, seen = Visible && Opacity > 0;
+            if (jump && ClientSize == sized) { base.OnResize(e); return; }
+            sized = ClientSize;
+            Page.Jump = jump;
+            double t0 = Anim.Now, t1 = t0, t2 = t0;
+            bool zoomed = false;
+            if (seen) Redraw(root, false);
+            try
+            {
+                zoomed = jump && BeginZoom(ZoomFor(ClientSize));
+                t1 = Anim.Now;
+                base.OnResize(e);
+                if (zoomed) EndZoom();
+                t2 = Anim.Now;
+            }
+            finally { if (seen) Redraw(root, true); }
+            if (seen) Present();
+            if (Anim.FrameLog != null)
+                Anim.Log(string.Format(System.Globalization.CultureInfo.InvariantCulture, "R\t{0:F1}\t{1}x{2}{3}\tzoom {4:F1}\tlayout {5:F1}\tpicture {6:F1}",
+                    t0, ClientSize.Width, ClientSize.Height, zoomed ? " " + Theme.Zoom : "", t1 - t0, t2 - t1, Anim.Now - t2));
+            Page.Jump = false;
+            if (jump) RestLater();
         }
 
-        /// <summary>Switches every control to the new zoom: fonts, sizes, then the layout.</summary>
-        void ApplyZoom(float zoom)
+        /// <summary>The size laid out last (back from the taskbar there is nothing to do).</summary>
+        Size sized;
+
+        [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, int m, IntPtr w, IntPtr l);
+        [DllImport("user32.dll")] static extern IntPtr GetDCEx(IntPtr h, IntPtr region, uint flags);
+        [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr h, IntPtr dc);
+        [DllImport("user32.dll")] static extern bool RedrawWindow(IntPtr h, IntPtr rect, IntPtr region, uint flags);
+
+        static void Redraw(Control c, bool on) { SendMessage(c.Handle, 0x0B /* WM_SETREDRAW */, (IntPtr)(on ? 1 : 0), IntPtr.Zero); }
+
+        /// <summary>
+        /// The whole window drawn aside, then shown at once. (Left to themselves some thirty controls paint one after
+        /// another, and between two refreshes of the screen half of them stand where they were.)
+        /// </summary>
+        void Present()
         {
-            if (!Theme.SetZoom(zoom)) return;
-            // Running transitions hold pictures of the old layout.
-            Transition.FinishAll();
-            root.SuspendLayout();
-            Rescale(root);
-            header.Height = S(60);
-            tabBar.Height = header.Height;
-            loadBar.Height = S(2);
-            toolbar.Height = S(60);
-            footer.Height = S(40);
-            content.Padding = new Padding(S(16), 0, S(16), S(4));
-            foreach (var m in new[] { menuAutorun, menuProc, menuUser })
+            double t0 = Anim.Now;
+            // One sheet for the whole drag: a new one of seven megabytes at every step took a fifth of a frame by itself.
+            var size = root.Size;
+            if (sheet == null || sheet.Size.Width < size.Width || sheet.Size.Height < size.Height)
             {
-                m.Font = Theme.UiFont;
-                m.Padding = new Padding(0, S(4), 0, S(4));
+                if (sheet != null) sheet.Dispose();
+                var screen = Screen.FromControl(this).Bounds.Size;
+                sheet = GdiBitmap.Create(Math.Max(size.Width, screen.Width), Math.Max(size.Height, screen.Height));
             }
+            double t1 = Anim.Now;
+            if (sheet != null) sheet.Put(root, 0, 0, false);
+            double t2 = Anim.Now;
+            IntPtr dc = sheet == null ? IntPtr.Zero : GetDCEx(root.Handle, IntPtr.Zero, 0x2 /* DCX_CACHE: over the children as well */);
+            if (dc == IntPtr.Zero) { root.Invalidate(true); return; }
+            GdiBitmap.BitBlt(dc, 0, 0, size.Width, size.Height, sheet.Dc, 0, 0, GdiBitmap.SRCCOPY);
+            ReleaseDC(root.Handle, dc);
+            if (!Page.Dragged) DropSheet();
+            if (Anim.FrameLog != null) Anim.Log(string.Format(System.Globalization.CultureInfo.InvariantCulture, "S\t{0:F1}\tsheet {1:F1}\tprint {2:F1}\tblit {3:F1}", t0, t1 - t0, t2 - t1, Anim.Now - t2));
+            RedrawWindow(root.Handle, IntPtr.Zero, IntPtr.Zero, 0x0008 | 0x0020 | 0x0080 /* valid, nothing to erase, all children */);
+        }
+
+        GdiBitmap sheet;
+
+        void DropSheet()
+        {
+            if (sheet != null) sheet.Dispose();
+            sheet = null;
+        }
+
+        /// <summary>(Moved to another screen without a new size: that one may be larger.)</summary>
+        protected override void OnResizeEnd(EventArgs e)
+        {
+            base.OnResizeEnd(e);
+            Page.Dragged = false;
+            DropSheet();
+            FitZoom(true);
+            RestLater();
+        }
+
+        /// <summary>What is not in sight is laid out once the window stands. (A tab opened earlier: then.)</summary>
+        void RestLater()
+        {
+            Anim.Run(restKey, 320, t => { }, () =>
+            {
+                if (Page.Dragged || IsDisposed) return;
+                foreach (var p in pages) Fresh(p);
+                PlacePages();
+                foreach (var p in pages) p.Rest();
+            }, t => t);
+        }
+
+        readonly object restKey = new object();
+
+        /// <summary>The size for this window, now. softly: one size dissolves into the other.</summary>
+        void FitZoom(bool softly = false)
+        {
+            if (WindowState == FormWindowState.Minimized || ClientSize.Width < 10 || pages == null) return;
+            float z = ZoomFor(ClientSize);
+            if (Math.Abs(z - Theme.Zoom) <= 0.001f) return;
+            if (!softly) { ApplyZoom(z); return; }
+            Transition.FinishAll();
+            Grow(z);
+        }
+
+        /// <summary>
+        /// The same window with larger or smaller letters: one picture dissolves into the other. (Pictures of texts that were
+        /// stretched on the way shook and blurred.)
+        /// </summary>
+        void Grow(float zoom) { Transition.CrossFade(root, () => ApplyZoom(zoom, true), 220); }
+
+        /// <summary>Switches every control to the new zoom: fonts, sizes, then the layout.</summary>
+        /// <param name="fading">A picture of the whole window is over it: that one is to stay.</param>
+        void ApplyZoom(float zoom, bool fading = false)
+        {
+            Page.Jump = true;
+            if (BeginZoom(zoom, fading)) { EndZoom(); RestLater(); }
+            Page.Jump = false;
+        }
+
+        /// <summary>Fonts and sizes of what is in sight; nothing is placed yet.</summary>
+        bool BeginZoom(float zoom, bool fading = false)
+        {
+            if (!Theme.SetZoom(zoom)) return false;
+            // Running transitions hold pictures of the old layout.
+            if (!fading) Transition.FinishAll();
+            root.SuspendLayout();
+            foreach (Control c in new Control[] { header, footer, toast, menu }) Rescale(c);
+            foreach (var p in pages) if (p.Visible) Rescale(p);
+            header.Height = S(56);
+            tabBar.Height = header.Height;
+            footer.Height = S(FooterH);
+            return true;
+        }
+
+        void EndZoom()
+        {
             root.ResumeLayout(true);
-            foreach (var lv in lists) lv.Bounds = listHost.DisplayRectangle;
+            PlacePages();
             LayoutHeader();
-            LayoutToolbar();
             LayoutFooter();
+            foreach (var p in pages) if (p.Visible) { p.ApplyScale(); p.Scaled = Theme.Zoom; }
             toast.Reposition(ToastAnchor());
             root.Invalidate(true);
+        }
+
+        /// <summary>A page that was out of sight while the size changed gets it now.</summary>
+        static void Fresh(Page p)
+        {
+            if (p.Scaled == Theme.Zoom) return;
+            p.Scaled = Theme.Zoom;
+            Rescale(p);
+            p.ApplyScale();
         }
 
         static void Rescale(Control c)
@@ -439,772 +649,178 @@ namespace Lighter
             var f = Theme.Remap(c.Font);
             if (f != c.Font) c.Font = f;
             var s = c as IScalable;
-            if (s != null) s.ApplyScale();
+            if (s != null && !(c is Page)) s.ApplyScale();
         }
 
         void LayoutHeader()
         {
             titleWidth = TextDraw.MeasureText("Lighter", Theme.TitleFont, Size.Empty, TextFormatFlags.NoPadding).Width + S(4);
-            tabBar.Location = new Point(S(64) + titleWidth + S(28), 0);
-            // Narrow window: the theme switch keeps only its icons so nothing overlaps the tabs.
-            bool compact = header.Width < tabBar.Right + S(24) + btnLang.Width + S(8) + themeSwitch.Width + S(16) + (compactTheme ? S(200) : 0);
-            if (compact != compactTheme)
+            tabBar.Location = new Point(Side + S(58) + titleWidth + S(20), 0);
+            // A narrow window: first the menu's word goes, then the
+            // names get smaller, then they become icons. Nothing overlaps.
+            int right = header.Width - Side - S(16), room = 0;
+            foreach (var letters in new[] { Theme.LeadBold, Theme.UiBold })
             {
-                compactTheme = compact;
-                themeSwitch.SetTexts(compact ? new[] { "", "" } : themeTexts);
+                tabBar.Write(letters);
+                btnMenu.Write(letters);
+                btnMenu.Compact = tabBar.Left + tabBar.FullWidth + S(24) > right - btnMenu.FullWidth;
+                btnMenu.Location = new Point(right - btnMenu.Width, (header.Height - btnMenu.Height) / 2);
+                room = btnMenu.Left - S(24) - tabBar.Left;
+                if (tabBar.FullWidth <= room) break;
             }
-            int y = (header.Height - themeSwitch.Height) / 2;
-            themeSwitch.Location = new Point(header.Width - themeSwitch.Width - S(16), y);
-            btnLang.Location = new Point(themeSwitch.Left - btnLang.Width - S(8), y);
+            tabBar.Compact = tabBar.FullWidth > room;
+            tabBar.Span = room;
             header.Invalidate();
         }
 
         void LayoutFooter()
         {
-            status.SetBounds(S(18), 0, status.Width, footer.Height);
-            btnBackup.Location = new Point(footer.Width - btnBackup.Width - S(16), (footer.Height - btnBackup.Height) / 2);
-            status.Width = Math.Max(S(100), btnBackup.Left - status.Left - S(12));
-        }
-
-        static int CaptionWidth(string text)
-        {
-            return S(24) + S(16) + S(8) + TextDraw.MeasureText(text, Theme.UiFont, Size.Empty, TextFormatFlags.NoPadding).Width;
-        }
-
-        /// <summary>
-        /// Filter, user and action buttons from the left, search on the right. In a narrow window the buttons
-        /// give up their captions one by one (tooltips still explain them): the least needed first.
-        /// </summary>
-        void LayoutToolbar()
-        {
-            bool procsTab = tabBar.SelectedIndex == TabProcs;
-            filter.Visible = btnUser.Visible = !procsTab;
-            btnEnable.Visible = btnDisable.Visible = btnDelete.Visible = !procsTab;
-            btnKill.Visible = procsTab;
-
-            int x = S(16), y = (toolbar.Height - S(Theme.ControlH)) / 2;
-            if (!procsTab)
+            status.SetBounds(Side + S(18), 0, status.Width, footer.Height);
+            int right = footer.Width - Side - S(18);
+            if (btnNotice.Visible)
             {
-                filter.Location = new Point(x, y);
-                x = filter.Right + S(8);
-                SetButton(btnUser, UserButtonText());
-                // A long account name ("NT AUTHORITY\LOCAL SERVICE") must not push the search box over the buttons.
-                if (btnUser.Width > S(220)) btnUser.Width = S(220);
-                btnUser.Location = new Point(x, y);
-                x = btnUser.Right + S(16);
+                btnNotice.Location = new Point(footer.Width - Side - btnNotice.Width - S(10), (footer.Height - btnNotice.Height) / 2);
+                right = btnNotice.Left - S(10);
             }
-
-            var buttons = procsTab ? new[] { btnKill, btnOpen } : new[] { btnEnable, btnDisable, btnDelete, btnOpen };
-            var captions = procsTab
-                ? new[] { L.T("Завершить процесс", "End process"), L.T("Расположение", "Show file") }
-                : new[] { L.T("Включить", "Enable"), L.T("Отключить", "Disable"), L.T("Удалить", "Delete"), L.T("Расположение", "Show file") };
-            // Fold order: last button first (Show file, then Delete, Disable, Enable).
-            var widths = captions.Select(CaptionWidth).ToArray();
-            int room = toolbar.Width - x - S(16) - (S(40) + S(8)) - S(160) - S(28);
-            int bare = S(40), folded = 0;
-            while (folded < buttons.Length && widths.Select((wd, i) => (i >= buttons.Length - folded ? bare : wd) + S(8)).Sum() + S(16) > room) folded++;
-            for (int i = 0; i < buttons.Length; i++)
-            {
-                string want = i >= buttons.Length - folded ? "" : captions[i];
-                if (buttons[i].Text != want) SetButton(buttons[i], want);
-                buttons[i].Location = new Point(x, y);
-                x = buttons[i].Right + S(8);
-                if (buttons[i] == btnDelete || buttons[i] == btnKill) x += S(8);
-            }
-            btnRefresh.Location = new Point(x, y);
-            x = btnRefresh.Right + S(8);
-            int w = Math.Max(S(160), Math.Min(S(320), toolbar.Width - x - S(28)));
-            search.SetBounds(toolbar.Width - S(16) - w, y, w, S(Theme.ControlH));
-        }
-
-        void UpdateSearchCue()
-        {
-            search.SetCue(tabBar.SelectedIndex == TabProcs ? L.T("Поиск процессов", "Search processes") : L.T("Поиск записей", "Search entries"));
-            tip.SetToolTip(search, L.T("Ищет по имени, команде, издателю, пользователю и расположению (Ctrl+F)",
-                "Searches names, commands, publishers, users and locations (Ctrl+F)"));
+            // The bar at the right, the stop button left of it: the status line keeps its width whether they show
+            // or not, so its text never jumps.
+            // Long enough to see it move, short enough to leave the words their half.
+            taskBar.Size = new Size(Math.Max(S(150), Math.Min(S(420), (right - status.Left) * 3 / 10)), S(28));
+            taskBar.Location = new Point(right - taskBar.Width, (footer.Height - taskBar.Height) / 2);
+            btnStop.Location = new Point(taskBar.Left - S(16) - btnStop.Width, (footer.Height - btnStop.Height) / 2);
+            // Nothing runs: the line has the whole footer (a change of its width moves no word, it starts at the left).
+            status.Width = Math.Max(S(100), (taskBar.Seen || btnStop.Visible ? btnStop.Left - S(12) : right) - status.Left);
         }
 
         Point ToastAnchor()
         {
-            return new Point(root.ClientSize.Width - S(28), footer.Top - S(14));
+            return new Point(root.ClientSize.Width - Side - S(28), footer.Top - S(14));
         }
 
-        void ShowToast(string text, ToastKind kind)
+        public void ShowToast(string text, ToastKind kind)
         {
             toast.Show(text, kind, ToastAnchor());
         }
 
-        // ---------- user filter ----------
-
-        string UserButtonText()
+        /// <summary>The newest running job the person started (quiet ones never show), or null.</summary>
+        Activity Current
         {
-            return userFilter == null ? L.T("Все пользователи", "All users") : UserDisplay(userFilter);
-        }
-
-        /// <summary>A user key (see AutorunItem.UserKey) as text in the current language.</summary>
-        static string UserDisplay(string key)
-        {
-            return key == AutorunItem.EveryoneKey ? L.T("Для всех", "Everyone") : key;
-        }
-
-        void UpdateUserButton()
-        {
-            SetButton(btnUser, UserButtonText());
-        }
-
-        void ShowUserMenu()
-        {
-            menuUser.Items.Clear();
-            // People first (profiles of this PC and "everyone"), then system accounts and groups tasks/services run as.
-            var cmp = StringComparer.CurrentCultureIgnoreCase;
-            var all = startup.Concat(tasks).Concat(services).ToList();
-            var people = new HashSet<string>(all.Where(i => i.Kind == SourceKind.Registry || i.Kind == SourceKind.StartupFolder || i.Kind == SourceKind.Packaged)
-                .Select(i => i.UserKey), StringComparer.OrdinalIgnoreCase);
-            var other = all.Select(i => i.UserKey).Where(n => n.Length > 0 && !people.Contains(n))
-                .Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(n => n, cmp).ToList();
-            // "Everyone" first among the people, then the profiles by name.
-            var peopleSorted = people.OrderBy(n => n == AutorunItem.EveryoneKey ? 0 : 1).ThenBy(n => n, cmp).ToList();
-            var groups = new List<List<string>> { new List<string> { null }, peopleSorted, other };
-            foreach (var group in groups.Where(g => g.Count > 0))
+            get
             {
-                if (menuUser.Items.Count > 0) menuUser.Items.Add(new ToolStripSeparator());
-                foreach (string name in group)
-                {
-                    string n = name;
-                    var mi = new ToolStripMenuItem(n == null ? L.T("Все пользователи", "All users") : UserDisplay(n))
-                    {
-                        Tag = new MenuTag { Glyph = string.Equals(n, userFilter, StringComparison.OrdinalIgnoreCase) ? "\uE73E" : "" },
-                    };
-                    mi.Click += (s, e) => SetUserFilter(n);
-                    menuUser.Items.Add(mi);
-                }
+                for (int i = tasks.Count - 1; i >= 0; i--) if (!tasks[i].Quiet) return tasks[i];
+                return null;
             }
-            menuUser.Show(btnUser, new Point(0, btnUser.Height + S(4)));
         }
 
-        void SetUserFilter(string name)
+        const int FooterH = 52;
+        string lastJob;
+        double jobSeen;
+        int statusTab = -1;
+
+        public void UpdateStatus()
         {
-            if (string.Equals(name, userFilter, StringComparison.OrdinalIgnoreCase)) return;
-            userFilter = name;
-            Transition.CrossFade(toolbar, LayoutToolbar, 200);
-            Rerender(200);
+            if (pages == null) return;
+            // What runs now, whichever tab it belongs to; otherwise the open tab's own line.
+            var cur = Current;
+            // A job of a moment is not announced, and between two steps the last one's words stay.
+            bool worth = cur != null && (cur.CancelAsked || Anim.Now - cur.Began > TaskBar.Short);
+            if (worth && cur.Text != null) { lastJob = cur.Text; jobSeen = Anim.Now; }
+            bool after = lastJob != null && Anim.Now - jobSeen < 900;
+            bool other = statusTab != tabBar.SelectedIndex;
+            statusTab = tabBar.SelectedIndex;
+            status.SetText(after ? lastJob : pages[tabBar.SelectedIndex].Status, (other || cur == null) && !after);
+            if (cur != null) Taskbar.Progress(this, cur.Value);
+            bool stop = worth && cur.CanCancel;
+            if (stop && (!btnStop.Visible || btnStop.Leaving)) btnStop.Appear();
+            else if (!stop) btnStop.Vanish();
+        }
+
+        public Activity BeginTask(string text, int stages = 1, int expectMs = 15000, Func<bool> cancel = null, bool quiet = false)
+        {
+            var a = new Activity(text, stages, expectMs, cancel) { Quiet = quiet };
+            if (!quiet && !tasks.Any(t => !t.Quiet))
+            {
+                runFailed = runStopped = false;
+                runSince = DateTime.UtcNow;
+            }
+            if (tasks.Count == 0)
+            {
+                footerTimer.Start();
+            }
+            tasks.Add(a);
+            if (!quiet) taskBar.Begin();
+            UpdateStatus();
+            return a;
+        }
+
+        public void EndTask(Activity a, bool ok = true)
+        {
+            if (a == null || a.Ended) return;
+            a.Ended = true;
+            tasks.Remove(a);
+            if (!a.Quiet)
+            {
+                // Stopped by the person: not a failure (no red), but no tick either.
+                if (a.CancelAsked) runStopped = true;
+                else if (!ok) runFailed = true;
+            }
+            // The bar ends with the last job the person started; quiet ones may go on behind it.
+            if (!a.Quiet && !tasks.Any(t => !t.Quiet))
+            {
+                taskBar.Finish(!runFailed, runStopped && !runFailed);
+                // The taskbar button: red for a moment after a failure, otherwise cleared.
+                if (runFailed)
+                {
+                    Taskbar.Progress(this, 1, true);
+                    Anim.Delay(2500, () => { if (Current == null) Taskbar.Progress(this, -1); });
+                }
+                else Taskbar.Progress(this, -1);
+                if (!runStopped && DateTime.UtcNow - runSince > TimeSpan.FromSeconds(10)) Taskbar.Flash(this);
+                runFailed = runStopped = false;
+            }
+            if (tasks.Count == 0)
+            {
+                footerTimer.Stop();
+                Anim.Delay(950, () => { if (!IsDisposed) UpdateStatus(); });
+            }
+            UpdateStatus();
+        }
+
+        public void OpenTab(int index)
+        {
+            menu.Close();
+            if (tabBar.SelectedIndex != index) tabBar.SelectedIndex = index;
         }
 
         // ---------- tabs ----------
 
-        ThemedListView CurrentList { get { return lists[tabBar.SelectedIndex]; } }
-
         void OnTabChanged()
         {
             int idx = tabBar.SelectedIndex;
-            int dir = idx > currentTab ? 1 : -1;
-            bool toolbarChanges = (idx == TabProcs) != (currentTab == TabProcs);
             currentTab = idx;
-            Transition.CrossFade(listHost, () =>
+            Action show = () =>
             {
-                EnsureRendered(idx);
-                for (int i = 0; i < lists.Length; i++) lists[i].Visible = i == idx;
-                // The change may run later (queued behind a theme or language fade): refresh what depends on it.
-                UpdateButtons();
-                UpdateStatus();
-                if (tabBar.SelectedIndex == idx) lists[idx].Focus();
-            }, 260, dir * S(36));
-            if (toolbarChanges) Transition.CrossFade(toolbar, () => { LayoutToolbar(); UpdateSearchCue(); }, 260);
-            UpdateButtons();
-            UpdateStatus();
-            CurrentList.Focus();
-        }
-
-        // ---------- loading ----------
-
-        void Reload()
-        {
-            if (loading) return;
-            loading = true;
-            loadBar.Start();
-            UpdateButtons();
-            var known = new HashSet<string>(icons.Keys, StringComparer.OrdinalIgnoreCase);
-            var th = new Thread(() => LoadWorker(known)) { IsBackground = true };
-            th.SetApartmentState(ApartmentState.STA); // COM: shell icons
-            th.Start();
-        }
-
-        static void Try(List<string> errors, string what, Action action)
-        {
-            try { action(); }
-            catch (Exception ex) { lock (errors) errors.Add(what + " (" + ex.Message + ")"); }
-        }
-
-        /// <summary>Runs a loader on its own STA thread (WScript.Shell and Task Scheduler are COM).</summary>
-        static Thread StartJob(List<string> errors, string what, Action action)
-        {
-            var t = new Thread(() => Try(errors, what, action)) { IsBackground = true };
-            t.SetApartmentState(ApartmentState.STA);
-            t.Start();
-            return t;
-        }
-
-        void LoadWorker(HashSet<string> knownIcons)
-        {
-            // A refresh looks at the files again: programs may have been updated or replaced meanwhile.
-            Signature.Reset();
-            PathUtil.Reset();
-            var errors = new List<string>();
-            var reg = new List<AutorunItem>();
-            var folders = new List<AutorunItem>();
-            var pk = new List<AutorunItem>();
-            var tk = new List<AutorunItem>();
-            var sv = new List<AutorunItem>();
-            var pr = new List<ProcInfo>();
-            var newIcons = new Dictionary<string, Bitmap>(StringComparer.OrdinalIgnoreCase);
-
-            // Sources are independent: load them side by side, total time = the slowest one. Each checks its
-            // own signatures; the process job also extracts its (many) icons meanwhile.
-            var jobs = new[]
-            {
-                StartJob(errors, L.T("реестр", "registry"), () => { reg.AddRange(RegistryRunSource.Load()); Signature.Apply(reg); }),
-                StartJob(errors, L.T("папки автозагрузки", "startup folders"), () => { folders.AddRange(StartupFolderSource.Load()); Signature.Apply(folders); }),
-                StartJob(errors, L.T("приложения из пакетов", "app packages"), () => { pk.AddRange(PackagedAppSource.Load()); Signature.Apply(pk); }),
-                StartJob(errors, L.T("планировщик", "task scheduler"), () => { tk.AddRange(TaskSchedulerSource.Load()); Signature.Apply(tk); }),
-                StartJob(errors, L.T("службы", "services"), () => { sv.AddRange(ServiceSource.Load()); Signature.Apply(sv); }),
-                StartJob(errors, L.T("процессы", "processes"), () =>
-                {
-                    pr.AddRange(ProcessList.Load());
-                    ExtractIcons(pr.Select(i => i.IconPath), knownIcons, newIcons);
-                }),
+                Fresh(pages[idx]);
+                pages[idx].CatchUp();
+                PlacePages();
+                for (int i = 0; i < pages.Length; i++) pages[i].Visible = i == idx;
+                // (Here, so that the focus is already in the picture that comes in.)
+                pages[idx].Activate();
             };
-            foreach (var j in jobs) j.Join();
-            var st = reg.Concat(folders).Concat(pk).ToList();
-
-            var autorunPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var it in st.Concat(tk).Concat(sv))
-                if (it.Enabled && it.ExePath.Length > 0 && !PathUtil.IsHost(it.ExePath)) autorunPaths.Add(it.ExePath);
-            ProcessList.MarkAutorun(pr, autorunPaths);
-            ExtractIcons(st.Concat(tk).Concat(sv).Select(i => i.IconPath), knownIcons, newIcons);
-
-            try
-            {
-                BeginInvoke((MethodInvoker)delegate { ApplyData(st, tk, sv, pr, newIcons, errors); });
-            }
-            catch (InvalidOperationException) { } // window closed while loading
-        }
-
-        static void ExtractIcons(IEnumerable<string> paths, HashSet<string> known, Dictionary<string, Bitmap> into)
-        {
-            foreach (string path in paths)
-            {
-                if (string.IsNullOrEmpty(path) || known.Contains(path) || into.ContainsKey(path)) continue;
-                if (!PathUtil.SafeExists(path) && !Directory.Exists(path)) continue;
-                try
-                {
-                    var bmp = Native.GetSmallIcon(path);
-                    if (bmp != null) into[path] = bmp;
-                }
-                catch { }
-            }
-        }
-
-        void ApplyData(List<AutorunItem> st, List<AutorunItem> tk, List<AutorunItem> sv, List<ProcInfo> pr,
-            Dictionary<string, Bitmap> newIcons, List<string> errors)
-        {
-            foreach (var kv in newIcons) icons[kv.Key] = kv.Value;
-            startup = st;
-            tasks = tk;
-            services = sv;
-            procs = pr;
-            MarkAllDirty();
-            bool wasFirst = firstLoad;
-            firstLoad = false;
-            Transition.CrossFade(listHost, () =>
-            {
-                foreach (var lv in lists) lv.Loading = false;
-                RenderCurrent();
-                UpdateButtons();
-                UpdateStatus();
-            }, wasFirst ? 320 : 220);
-
-            loading = false;
-            loadBar.Stop();
-            UpdateButtons();
+            if (instantTab) show();
+            // (The tab underline slides for as long.)
+            else Transition.Through(pageHost, show, tabBar.Side, true);
             UpdateStatus();
-            if (errors.Count > 0) ShowToast(L.T("Не удалось прочитать: ", "Could not read: ") + string.Join("; ", errors), ToastKind.Error);
-            else if (!wasFirst) ShowToast(L.T("Данные обновлены", "Data refreshed"), ToastKind.Info);
-
-            // Loading leaves a lot of short-lived garbage (COM wrappers, task XML, old rows).
-            // Collect it once the transition is over, so it never costs an animation frame.
-            Anim.Delay(700, () =>
-            {
-                System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
-                GC.Collect();
-            });
-        }
-
-        // ---------- rendering ----------
-
-        static bool Matches(string q, params string[] fields)
-        {
-            if (q.Length == 0) return true;
-            foreach (string f in fields)
-                if (f != null && f.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0) return true;
-            return false;
-        }
-
-        void MarkAllDirty()
-        {
-            for (int i = 0; i < dirty.Length; i++) dirty[i] = true;
-        }
-
-        /// <summary>Filter, user or search changed: the visible list fades into the new rows, the others follow when shown.</summary>
-        void Rerender(int ms)
-        {
-            MarkAllDirty();
-            Transition.CrossFade(listHost, () => { RenderCurrent(); UpdateButtons(); UpdateStatus(); }, ms);
-            UpdateButtons();
-            UpdateStatus();
-        }
-
-        void RenderCurrent()
-        {
-            EnsureRendered(tabBar.SelectedIndex);
-        }
-
-        void EnsureRendered(int tab)
-        {
-            if (!dirty[tab] || firstLoad) return;
-            dirty[tab] = false;
-            switch (tab)
-            {
-                case TabStartup: RenderAutoruns(lvStartup, startup); break;
-                case TabTasks: RenderAutoruns(lvTasks, tasks); break;
-                case TabServices: RenderAutoruns(lvServices, services); break;
-                default: RenderProcs(); break;
-            }
-        }
-
-        /// <summary>Selecting many rows fires one event per row; refresh the buttons once afterwards.</summary>
-        void QueueUpdateButtons()
-        {
-            if (buttonsQueued || !IsHandleCreated) return;
-            buttonsQueued = true;
-            BeginInvoke((MethodInvoker)delegate
-            {
-                buttonsQueued = false;
-                UpdateButtons();
-            });
-        }
-
-        static void Fill(ThemedListView lv, List<ListViewItem> rows, HashSet<object> selected)
-        {
-            lv.BeginUpdate();
-            lv.Items.Clear();
-            lv.ResetRowStates();
-            lv.Items.AddRange(rows.ToArray());
-            lv.Sort();
-            lv.QuietSelection = true; // restoring the selection must not replay its animation
-            foreach (var row in rows)
-                if (selected.Contains(row.Tag)) row.Selected = true;
-            lv.QuietSelection = false;
-            lv.EndUpdate();
-            lv.FitLastColumn();
-        }
-
-        static string NotFoundText(string q)
-        {
-            return L.T("Ничего не найдено по запросу ", "Nothing matches ") + L.Quote(q);
-        }
-
-        /// <summary>Whether the filter and the user choice let this entry through (search aside).</summary>
-        bool Passes(AutorunItem it)
-        {
-            if (filter.SelectedIndex == FilterThirdParty && it.IsSystem) return false;
-            if (filter.SelectedIndex == FilterUnsigned && !it.Unsigned) return false;
-            if (userFilter != null && !string.Equals(it.UserKey, userFilter, StringComparison.OrdinalIgnoreCase)) return false;
-            return true;
-        }
-
-        void RenderAutoruns(ThemedListView lv, List<AutorunItem> items)
-        {
-            // By key, not by object: a refresh builds new items for the same entries.
-            var selected = new HashSet<string>(lv.SelectedItems.Cast<ListViewItem>().Select(r => ((AutorunItem)r.Tag).Key));
-            var selectedRows = new HashSet<object>();
-            string q = search.Text.Trim();
-            var rows = new List<ListViewItem>();
-            int hidden = 0;
-            foreach (var it in items)
-            {
-                if (!Passes(it)) { hidden++; continue; }
-                string location = it.Location;
-                string publisher = it.PublisherText;
-                if (!Matches(q, it.Name, it.Command, publisher, location, it.UserName)) continue;
-                rows.Add(new ListViewItem(new[] { it.Name, it.StateText, publisher, it.UserName, it.Command, location }) { Tag = it });
-                if (selected.Count > 0 && selected.Contains(it.Key)) selectedRows.Add(it);
-            }
-            if (q.Length > 0)
-            {
-                lv.EmptyGlyph = "\uE721";
-                lv.EmptyText = NotFoundText(q);
-            }
-            else if (filter.SelectedIndex == FilterUnsigned && userFilter == null)
-            {
-                lv.EmptyGlyph = "\uE73E";
-                lv.EmptyText = L.T("Все файлы здесь подписаны", "Every file here is signed");
-            }
-            else if (hidden > 0)
-            {
-                lv.EmptyGlyph = "\uE71C";
-                lv.EmptyText = L.T("Подходящих записей нет. Скрыто фильтром: " + hidden + " — выберите «Все», чтобы их показать",
-                    "No matching entries. " + hidden + " hidden by the filter — choose \"All\" to show them");
-            }
-            else
-            {
-                lv.EmptyGlyph = "\uE7E8";
-                lv.EmptyText = L.T("Записей нет", "No entries");
-            }
-            Fill(lv, rows, selectedRows);
-        }
-
-        void RenderProcs()
-        {
-            var selected = new HashSet<object>(lvProcs.SelectedItems.Cast<ListViewItem>().Select(r => (object)((ProcInfo)r.Tag).Pid));
-            string q = search.Text.Trim();
-            var rows = new List<ListViewItem>();
-            var selectedRows = new HashSet<object>();
-            string yes = L.T("Да", "Yes");
-            foreach (var pi in procs)
-            {
-                if (!Matches(q, pi.Name, pi.Path, pi.Publisher, pi.Pid.ToString())) continue;
-                var row = new ListViewItem(new[]
-                {
-                    pi.Name, pi.Pid.ToString(), (pi.Memory / 1048576.0).ToString("N1"),
-                    pi.Publisher, pi.Autorun ? yes : "", pi.Path
-                }) { Tag = pi };
-                rows.Add(row);
-                if (selected.Contains(pi.Pid)) selectedRows.Add(pi);
-            }
-            lvProcs.EmptyGlyph = q.Length > 0 ? "\uE721" : "\uE9D9";
-            lvProcs.EmptyText = q.Length > 0 ? NotFoundText(q) : L.T("Записей нет", "No entries");
-            Fill(lvProcs, rows, selectedRows);
-        }
-
-        void UpdateStatus()
-        {
-            var lv = CurrentList;
-            if (firstLoad)
-            {
-                status.SetText(L.T("Загрузка…", "Loading…"));
-                return;
-            }
-            if (lv == lvProcs)
-            {
-                var shown = lvProcs.Items.Cast<ListViewItem>().Select(r => (ProcInfo)r.Tag).ToList();
-                long mem = shown.Sum(p => p.Memory);
-                status.SetText(string.Format(L.T("Процессов: {0}  ·  из автозапуска: {1}  ·  память: {2:N1} ГБ",
-                    "Processes: {0}  ·  from autostart: {1}  ·  memory: {2:N1} GB"),
-                    shown.Count, shown.Count(p => p.Autorun), mem / 1073741824.0));
-                return;
-            }
-            var items = lv.Items.Cast<ListViewItem>().Select(r => (AutorunItem)r.Tag).ToList();
-            int on = items.Count(i => i.Enabled);
-            string text = string.Format(L.T("Показано: {0}  ·  включено: {1}  ·  отключено: {2}", "Shown: {0}  ·  enabled: {1}  ·  disabled: {2}"),
-                items.Count, on, items.Count - on);
-            int unsigned = items.Count(i => i.Unsigned);
-            if (unsigned > 0) text += L.T("  ·  без подписи: ", "  ·  unsigned: ") + unsigned;
-            int missing = items.Count(i => !i.FileExists);
-            if (missing > 0) text += L.T("  ·  файл не найден: ", "  ·  file missing: ") + missing;
-            int hidden = (lv == lvTasks ? tasks : lv == lvServices ? services : startup).Count(i => !Passes(i));
-            if (hidden > 0) text += L.T("  ·  скрыто фильтром: ", "  ·  hidden by filter: ") + hidden;
-            status.SetText(text);
-        }
-
-        void UpdateButtons()
-        {
-            bool procsTab = tabBar.SelectedIndex == TabProcs;
-            if (procsTab)
-            {
-                bool any = lvProcs.SelectedItems.Count > 0;
-                // Nothing is changed while a refresh is reading: its result would overwrite the change.
-                btnKill.Enabled = miKill.Enabled = any && !loading;
-                btnOpen.Enabled = miProcOpen.Enabled = miProcCopy.Enabled = any;
-            }
-            else
-            {
-                var sel = SelectedAutoruns();
-                btnEnable.Enabled = miEnable.Enabled = !loading && sel.Any(i => i.CanToggle && !i.Enabled);
-                btnDisable.Enabled = miDisable.Enabled = !loading && sel.Any(i => i.CanToggle && i.Enabled);
-                btnDelete.Enabled = miDelete.Enabled = !loading && sel.Any(i => i.CanDelete);
-                miDelete.Visible = tabBar.SelectedIndex != TabServices;
-                miDelete.Text = sel.Count > 0 && sel.All(i => i.ResetToDefault) ? L.T("Вернуть значение Windows", "Restore the Windows value") : L.T("Удалить", "Delete");
-                btnOpen.Enabled = miOpen.Enabled = miCopy.Enabled = sel.Count > 0;
-            }
-            btnRefresh.Enabled = !loading;
-        }
-
-        List<AutorunItem> SelectedAutoruns()
-        {
-            return CurrentList.SelectedItems.Cast<ListViewItem>().Select(r => r.Tag as AutorunItem).Where(i => i != null).ToList();
-        }
-
-        List<AutorunItem> ListFor(AutorunItem it)
-        {
-            switch (it.Kind)
-            {
-                case SourceKind.Task: return tasks;
-                case SourceKind.Service: return services;
-                default: return startup;
-            }
-        }
-
-        // ---------- actions ----------
-
-        /// <summary>"«name» done" for one item, "Done: N" for several.</summary>
-        static string Describe(List<string> names, string one, string many)
-        {
-            return names.Count == 1 ? L.Quote(names[0]) + " " + one : many + names.Count;
-        }
-
-        void ReportErrors(List<string> errors)
-        {
-            string text = L.T("Ошибка: ", "Error: ") + errors[0];
-            if (errors.Count > 1) text += L.T(" (и ещё ", " (and ") + (errors.Count - 1) + L.T(")", " more)");
-            ShowToast(text, ToastKind.Error);
-        }
-
-        /// <summary>
-        /// A confirmation dialog runs its own message loop: a refresh that finished meanwhile has rebuilt the
-        /// list, and the rows the user confirmed are gone.
-        /// </summary>
-        bool StillValid(ThemedListView lv, List<ListViewItem> rows)
-        {
-            return !loading && rows.All(r => r.ListView == lv);
-        }
-
-        /// <summary>Rows on their way out are no longer selected, so a second Del or Space cannot reach them.</summary>
-        void Unselect(ThemedListView lv, List<ListViewItem> rows)
-        {
-            lv.QuietSelection = true;
-            foreach (var r in rows) r.Selected = false;
-            lv.QuietSelection = false;
-            UpdateButtons();
-        }
-
-        void DoToggle(bool enable)
-        {
-            if (tabBar.SelectedIndex == TabProcs || loading) return;
-            var lv = CurrentList;
-            var rows = lv.SelectedItems.Cast<ListViewItem>()
-                .Where(r => { var it = r.Tag as AutorunItem; return it != null && it.CanToggle && it.Enabled != enable; })
-                .ToList();
-            if (rows.Count == 0) return;
-            bool hasServices = rows.Any(r => ((AutorunItem)r.Tag).Kind == SourceKind.Service);
-            if (!enable && hasServices && !ThemedDialog.Confirm(this, L.T("Отключение служб", "Disable services"),
-                    L.T("Отключение служб может нарушить работу Windows или установленных программ.\n" +
-                        "Служба продолжит работать сейчас, но не запустится при следующей загрузке.\n\nОтключить?",
-                        "Disabling services can break Windows or installed programs.\n" +
-                        "The service keeps running now but will not start on the next boot.\n\nDisable?"),
-                    L.T("Отключить", "Disable"), "\uE769", false))
-                return;
-
-            if (!StillValid(lv, rows)) return;
-
-            var done = new List<ListViewItem>();
-            var names = new List<string>();
-            var errors = new List<string>();
-            Cursor = Cursors.WaitCursor;
-            foreach (var row in rows)
-            {
-                var it = (AutorunItem)row.Tag;
-                try
-                {
-                    Autoruns.SetEnabled(it, enable);
-                    row.SubItems[1].Text = it.StateText;
-                    done.Add(row);
-                    names.Add(it.Name);
-                }
-                catch (Exception ex) { errors.Add(it.Name + ": " + ex.Message); }
-            }
-            Cursor = Cursors.Default;
-
-            lv.Flash(done, enable ? Theme.Current.Success : Theme.Current.Warning);
-            UpdateButtons();
-            UpdateStatus();
-            if (errors.Count > 0) ReportErrors(errors);
-            else if (names.Count > 0)
-            {
-                string text = enable
-                    ? Describe(names, L.T("включено", "enabled"), L.T("Включено записей: ", "Entries enabled: "))
-                    : Describe(names, L.T("отключено", "disabled"), L.T("Отключено записей: ", "Entries disabled: "));
-                if (hasServices) text += L.T(" · для служб — со следующей загрузки", " · services: from the next boot");
-                ShowToast(text, ToastKind.Success);
-            }
-        }
-
-        void DoDelete()
-        {
-            if (tabBar.SelectedIndex == TabProcs || loading) return;
-            var lv = CurrentList;
-            var rows = lv.SelectedItems.Cast<ListViewItem>()
-                .Where(r => { var it = r.Tag as AutorunItem; return it != null && it.CanDelete; })
-                .ToList();
-            if (rows.Count == 0) return;
-            var first = (AutorunItem)rows[0].Tag;
-            string msg;
-            if (rows.Count == 1 && first.ResetToDefault)
-                msg = L.T("Вернуть для ", "Put ") + L.Quote(first.Name) + L.T(" значение Windows по умолчанию?\n\nСейчас: ", " back to the Windows default?\n\nNow: ")
-                    + first.Command + L.T("\nСтанет: ", "\nWill be: ") + first.DefaultValue;
-            else if (rows.Count == 1)
-                msg = L.T("Удалить ", "Remove ") + L.Quote(first.Name) + L.T(" из автозагрузки?", " from startup?");
-            else
-                msg = L.T("Удалить выбранные записи (" + rows.Count + ") из автозагрузки?", "Remove the selected entries (" + rows.Count + ") from startup?");
-            msg += L.T("\n\nСначала будет сохранена резервная копия:\n", "\n\nA backup copy is saved first:\n") + Backup.Dir;
-            bool reset = rows.All(r => ((AutorunItem)r.Tag).ResetToDefault);
-            if (!ThemedDialog.Confirm(this, reset ? L.T("Значение Windows", "Windows default") : L.T("Удаление", "Delete"), msg,
-                    reset ? L.T("Вернуть", "Restore") : L.T("Удалить", "Delete"), reset ? "\uE777" : "\uE74D", true)) return;
-
-            if (!StillValid(lv, rows)) return;
-
-            var removed = new List<ListViewItem>();
-            var names = new List<string>();
-            var errors = new List<string>();
-            foreach (var row in rows)
-            {
-                var it = (AutorunItem)row.Tag;
-                try
-                {
-                    Autoruns.Delete(it);
-                    ListFor(it).Remove(it);
-                    removed.Add(row);
-                    names.Add(it.Name);
-                }
-                catch (Exception ex) { errors.Add(it.Name + ": " + ex.Message); }
-            }
-            Unselect(lv, removed);
-            lv.FadeOutAndRemove(removed, () => { UpdateButtons(); UpdateStatus(); });
-            if (errors.Count > 0) ReportErrors(errors);
-            else ShowToast(Describe(names, L.T("удалено, копия — в «Резервные копии»", "deleted, a copy is in \"Backups\""),
-                L.T("Удалено записей: ", "Entries deleted: ")), ToastKind.Success);
-        }
-
-        void DoKill()
-        {
-            if (loading) return;
-            var rows = lvProcs.SelectedItems.Cast<ListViewItem>()
-                .Where(r => ((ProcInfo)r.Tag).Pid != Process.GetCurrentProcess().Id)
-                .ToList();
-            if (rows.Count == 0) return;
-            var first = (ProcInfo)rows[0].Tag;
-            string msg = rows.Count == 1
-                ? L.T("Завершить процесс ", "End process ") + L.Quote(first.Name) + " (PID " + first.Pid + ")?"
-                : L.T("Завершить выбранные процессы (" + rows.Count + ")?", "End the selected processes (" + rows.Count + ")?");
-            msg += L.T("\n\nНесохранённые данные в этих программах будут потеряны.", "\n\nUnsaved data in these programs will be lost.");
-            if (!ThemedDialog.Confirm(this, L.T("Завершение процесса", "End process"), msg, L.T("Завершить", "End"), "\uE71A", true)) return;
-
-            if (!StillValid(lvProcs, rows)) return;
-
-            var removed = new List<ListViewItem>();
-            var names = new List<string>();
-            var errors = new List<string>();
-            foreach (var row in rows)
-            {
-                var pi = (ProcInfo)row.Tag;
-                try
-                {
-                    ProcessList.Kill(pi.Pid);
-                    procs.Remove(pi);
-                    removed.Add(row);
-                    names.Add(pi.Name);
-                }
-                catch (Exception ex) { errors.Add(pi.Name + ": " + ex.Message); }
-            }
-            Unselect(lvProcs, removed);
-            lvProcs.FadeOutAndRemove(removed, () => { UpdateButtons(); UpdateStatus(); });
-            if (errors.Count > 0) ReportErrors(errors);
-            else ShowToast(Describe(names, L.T("завершён", "ended"), L.T("Завершено процессов: ", "Processes ended: ")), ToastKind.Success);
-        }
-
-        string SelectedPath()
-        {
-            var row = CurrentList.SelectedItems.Cast<ListViewItem>().FirstOrDefault();
-            if (row == null) return null;
-            var it = row.Tag as AutorunItem;
-            if (it != null) return it.OpenPath;
-            var pi = row.Tag as ProcInfo;
-            return pi != null ? pi.Path : null;
-        }
-
-        void DoOpen()
-        {
-            string path = SelectedPath();
-            if (string.IsNullOrEmpty(path)) return;
-            try
-            {
-                if (PathUtil.SafeExists(path)) Process.Start("explorer.exe", "/select,\"" + path + "\"");
-                else if (Directory.Exists(path)) Process.Start("explorer.exe", "\"" + path + "\"");
-                else ShowToast(L.T("Файл не найден: ", "File not found: ") + path, ToastKind.Error);
-            }
-            catch (Exception ex) { ShowToast(L.T("Не удалось открыть: ", "Could not open: ") + ex.Message, ToastKind.Error); }
-        }
-
-        void DoCopy()
-        {
-            var row = CurrentList.SelectedItems.Cast<ListViewItem>().FirstOrDefault();
-            if (row == null) return;
-            var it = row.Tag as AutorunItem;
-            string text = it != null ? it.Command : ((ProcInfo)row.Tag).Path;
-            if (string.IsNullOrEmpty(text)) return;
-            try
-            {
-                Clipboard.SetText(text);
-                ShowToast(L.T("Скопировано в буфер обмена", "Copied to clipboard"), ToastKind.Info);
-            }
-            catch (Exception ex) { ShowToast(L.T("Не удалось скопировать: ", "Could not copy: ") + ex.Message, ToastKind.Error); }
-        }
-
-        void OpenBackupFolder()
-        {
-            try
-            {
-                Backup.EnsureDir();
-                Process.Start("explorer.exe", "\"" + Backup.Dir + "\"");
-            }
-            catch (Exception ex) { ShowToast(L.T("Не удалось открыть папку: ", "Could not open the folder: ") + ex.Message, ToastKind.Error); }
-        }
-
-        // ---------- keyboard ----------
-
-        void ListKeyDown(object sender, KeyEventArgs e)
-        {
-            var lv = (ThemedListView)sender;
-            if (e.KeyCode == Keys.Delete)
-            {
-                if (lv == lvProcs) DoKill(); else DoDelete();
-                e.Handled = true;
-            }
-            else if (e.KeyCode == Keys.Space && lv != lvProcs)
-            {
-                var sel = SelectedAutoruns().Where(i => i.CanToggle).ToList();
-                if (sel.Count > 0) DoToggle(!sel.All(i => i.Enabled));
-                e.Handled = e.SuppressKeyPress = true;
-            }
-            else if (e.KeyCode == Keys.A && e.Control)
-            {
-                lv.BeginUpdate();
-                lv.QuietSelection = true;
-                foreach (ListViewItem row in lv.Items) row.Selected = true;
-                lv.QuietSelection = false;
-                lv.EndUpdate();
-                lv.Invalidate();
-                e.Handled = true;
-            }
         }
 
         protected override void OnKeyDown(KeyEventArgs e)
         {
             base.OnKeyDown(e);
-            if (e.KeyCode == Keys.F5) { Reload(); e.Handled = true; }
-            else if (e.KeyCode == Keys.F && e.Control) { search.FocusBox(); e.Handled = true; }
-            else if (e.Control && e.KeyCode >= Keys.D1 && e.KeyCode <= Keys.D4)
+            if (e.KeyCode == Keys.F5) { pages[currentTab].RefreshData(); e.Handled = true; }
+            else if (e.KeyCode == Keys.F && e.Control) { pages[currentTab].FocusSearch(); e.Handled = true; }
+            else if (e.Control && e.KeyCode >= Keys.D1 && e.KeyCode < Keys.D1 + pages.Length)
             {
-                tabBar.SelectedIndex = e.KeyCode - Keys.D1;
+                OpenTab(tabBar.At(e.KeyCode - Keys.D1));
                 e.Handled = true;
             }
         }

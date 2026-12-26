@@ -21,7 +21,11 @@ namespace Lighter
         public static void Reset()
         {
             lock (publishers) publishers.Clear();
+            lock (far) far.Clear();
         }
+
+        // A server that does not answer costs seconds for each question: it is asked about a file once in a reading.
+        static readonly Dictionary<string, bool> far = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
 
         /// <summary>
         /// Extracts the executable path from a command line (quotes, spaces, env vars, NT prefixes). A bare name
@@ -32,8 +36,9 @@ namespace Lighter
             if (string.IsNullOrWhiteSpace(command)) return "";
             string s = Environment.ExpandEnvironmentVariables(command.Trim());
             if (s.StartsWith(@"\??\")) s = s.Substring(4);
+            while (s.StartsWith("\"\"")) s = s.Substring(1);   // some installers write ""C:\...
             if (s.StartsWith(@"\SystemRoot\", StringComparison.OrdinalIgnoreCase)) s = WinDir + s.Substring(11);
-            else if (s.StartsWith(@"System32\", StringComparison.OrdinalIgnoreCase)) s = Path.Combine(WinDir, s);
+            else if (s.StartsWith(@"System32\", StringComparison.OrdinalIgnoreCase)) s = WinDir.TrimEnd('\\') + "\\" + s;   // (joined by hand: quotes in it make Path.Combine throw)
 
             string exe = null;
             if (s.StartsWith("\""))
@@ -88,8 +93,13 @@ namespace Lighter
 
         public static bool SafeExists(string path)
         {
-            try { return !string.IsNullOrEmpty(path) && File.Exists(path); }
-            catch { return false; }
+            if (string.IsNullOrEmpty(path)) return false;
+            bool there, server = path.StartsWith(@"\\", StringComparison.Ordinal);
+            if (server) lock (far) if (far.TryGetValue(path, out there)) return there;
+            try { there = File.Exists(path); }
+            catch { there = false; }
+            if (server) lock (far) far[path] = there;
+            return there;
         }
 
         public static string GetPublisher(string path)
@@ -129,7 +139,8 @@ namespace Lighter
         /// names are looked up in System32), or null. A file outside Windows wins over a Windows one:
         /// "rundll32 url.dll,FileProtocolHandler C:\x\evil.exe" runs evil.exe, not url.dll.
         /// outside: the arguments also point outside Windows at something that is not a file here
-        /// (a URL, a missing path), so the Windows file found says little.
+        /// (a URL, a missing path), or it is one launcher starting another, or the command itself stands in the
+        /// arguments (powershell -enc …, cmd /c net.exe …): the Windows file found says little.
         /// </summary>
         public static string FileInArgs(string command, out bool outside)
         {
@@ -140,6 +151,10 @@ namespace Lighter
             // skip the program itself
             if (s.StartsWith("\"")) { int e = s.IndexOf('"', 1); i = e < 0 ? s.Length : e + 1; }
             else { int e = s.IndexOf(' '); i = e < 0 ? s.Length : e; }
+            string self = s.Substring(0, i).Trim('"', ' ');
+            self = self.Substring(self.LastIndexOf('\\') + 1).ToLowerInvariant();
+            if (self.EndsWith(".exe")) self = self.Substring(0, self.Length - 4);
+            bool ps = self == "powershell" || self == "pwsh", shell = ps || self == "cmd" || self == "conhost";
             var tokens = new List<string>();
             while (i < s.Length)
             {
@@ -163,6 +178,7 @@ namespace Lighter
             foreach (string raw in tokens)
             {
                 string t = raw;
+                if (ps && t.Length > 1 && (t[0] == '-' || t[0] == '/') && IsCommandSwitch(t.Substring(1))) { outside = true; continue; }
                 if (t.IndexOf("://", StringComparison.Ordinal) > 0) { outside = true; continue; }   // regsvr32 /i:http://…, mshta http://…
                 int colon = t.IndexOf(':');
                 if (t.StartsWith("/") && colon > 0) t = t.Substring(colon + 1);   // regsvr32 /i:file
@@ -179,19 +195,40 @@ namespace Lighter
                         {
                             if (!inWindows) return t;
                             if (windowsFile == null) windowsFile = t;
+                            if (Starts(t, shell)) outside = true;
                         }
                         else if (!inWindows && t.IndexOf('\\') >= 0) outside = true;
                         continue;
                     }
-                    if (Path.GetExtension(t).Length > 1)
-                    {
-                        string sys = Path.Combine(Environment.SystemDirectory, t);
-                        if (windowsFile == null && SafeExists(sys)) windowsFile = sys;
-                    }
+                    bool named = Path.GetExtension(t).Length > 1;
+                    string sys = Path.Combine(Environment.SystemDirectory, named ? t : t + ".exe");
+                    if (!named && !IsLauncher(sys) || !SafeExists(sys)) continue;
+                    if (windowsFile == null) windowsFile = sys;
+                    if (Starts(sys, shell)) outside = true;
                 }
                 catch { }
             }
             return windowsFile;
+        }
+
+        /// <summary>A program of Windows whose own arguments decide what happens.</summary>
+        static bool Starts(string file, bool byShell)
+        {
+            return IsLauncher(file) || byShell && file.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>PowerShell takes any beginning of the words -EncodedCommand (and -ec) and -Command.</summary>
+        static bool IsCommandSwitch(string s)
+        {
+            return s.Equals("ec", StringComparison.OrdinalIgnoreCase) || "encodedcommand".StartsWith(s, StringComparison.OrdinalIgnoreCase)
+                || "command".StartsWith(s, StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>The same name in System32, or the name as it is when it cannot be a file's.</summary>
+        public static string InSystem(string name)
+        {
+            try { return Path.IsPathRooted(name) ? name : Path.Combine(Environment.SystemDirectory, name); }
+            catch { return name; }
         }
 
         static bool IsUnderWindows(string path)

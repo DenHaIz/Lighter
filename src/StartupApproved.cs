@@ -13,20 +13,28 @@ namespace Lighter
     {
         const string BaseKey = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\";
 
-        /// <summary>Names of the disabled entries in one subkey (Run, Run32, StartupFolder).</summary>
-        public static HashSet<string> ReadDisabled(RegistryKey root, string sub)
+        /// <summary>The disabled entries in one subkey (Run, Run32, StartupFolder) and when each was turned off (null: not recorded).</summary>
+        public static Dictionary<string, DateTime?> ReadDisabled(RegistryKey root, string sub)
         {
-            var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var set = new Dictionary<string, DateTime?>(StringComparer.OrdinalIgnoreCase);
             using (var k = root.OpenSubKey(BaseKey + sub))
             {
                 if (k == null) return set;
                 foreach (string name in k.GetValueNames())
                 {
                     var data = k.GetValue(name) as byte[];
-                    if (data != null && data.Length > 0 && (data[0] & 1) != 0) set.Add(name);
+                    if (data != null && data.Length > 0 && (data[0] & 1) != 0) set[name] = When(data);
                 }
             }
             return set;
+        }
+
+        static DateTime? When(byte[] data)
+        {
+            if (data.Length < 12) return null;
+            long t = BitConverter.ToInt64(data, 4);
+            try { return t > 0 ? (DateTime?)DateTime.FromFileTime(t) : null; }
+            catch (ArgumentOutOfRangeException) { return null; }
         }
 
         public static void Set(RegistryKey root, string sub, string name, bool enabled)

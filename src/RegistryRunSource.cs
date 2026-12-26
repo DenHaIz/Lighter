@@ -32,6 +32,8 @@ namespace Lighter
             new RunKey(Cv + @"Policies\Explorer\Run", null, @"HKLM\Policies\Run", false, false),
         };
 
+        const string OnceEx = @"\RunOnceEx\";
+
         static readonly RunKey[] UserKeys =
         {
             new RunKey(Cv + "Run", "Run", @"HKCU\Run", false, false),
@@ -40,13 +42,19 @@ namespace Lighter
         };
 
         /// <summary>HKLM plus the HKCU of every user profile on the PC (users that cannot be read are skipped).</summary>
-        public static List<AutorunItem> Load()
+        public static List<AutorunItem> Load() { return Load(null, null); }
+
+        /// <param name="also">Asked of each user while the registry is open (that of someone signed out has to be copied for it).</param>
+        /// <param name="read">The registry is not needed any more.</param>
+        public static List<AutorunItem> Load(Action<RegistryKey, UserProfile> also, Action read)
         {
             var list = new List<AutorunItem>();
             var run = new List<AutorunItem>();
             using (var root = HiveRoot.Open(null, false))
             {
                 AddKeys(run, root.Key, null, MachineKeys);
+                AddOnceEx(run, root.Key, Cv, false);
+                AddOnceEx(run, root.Key, Cv32, true);
                 ExtraLocations.AddMachine(list, root.Key);
             }
             foreach (var user in UserProfile.All())
@@ -57,18 +65,28 @@ namespace Lighter
                     // on a dead network path) come after it is released, so the user can still log on.
                     using (var root = HiveRoot.Open(user, false))
                     {
+                        if (also != null) also(root.Key, user);
                         AddKeys(run, root.Key, user, UserKeys);
-                        ExtraLocations.AddUser(list, root.Key, user);
+                        ExtraLocations.AddUser(run, root.Key, user);
                     }
                 }
                 catch { }
             }
+            if (read != null) read();
             foreach (var it in run)
             {
-                // %LOCALAPPDATA% in another user's entry means that user's folder, not the administrator's.
-                it.ExePath = it.SignPath = PathUtil.ExtractExe(Expand(it));
-                it.FileExists = PathUtil.SafeExists(it.ExePath);
-                it.Publisher = PathUtil.GetPublisher(it.ExePath);
+                it.FileExists = false;
+                try
+                {
+                    // %LOCALAPPDATA% in another user's entry means that user's folder, not the administrator's.
+                    string command = Expand(it);
+                    // RunOnceEx may name a library: "file.dll|function|arguments", or "||program arguments".
+                    if (it.RegPath.IndexOf(OnceEx, StringComparison.OrdinalIgnoreCase) >= 0) command = command.TrimStart('|').Split('|')[0];
+                    it.ExePath = it.SignPath = PathUtil.ExtractExe(command);
+                    it.FileExists = PathUtil.SafeExists(it.ExePath);
+                    it.Publisher = PathUtil.GetPublisher(it.ExePath);
+                }
+                catch { } // a command nobody can read (anyone may write one) must not hide the others
             }
             list.InsertRange(0, run);
             return list;
@@ -82,7 +100,7 @@ namespace Lighter
 
         static void AddKeys(List<AutorunItem> list, RegistryKey root, UserProfile user, RunKey[] keys)
         {
-            var disabled = new Dictionary<string, HashSet<string>>();
+            var disabled = new Dictionary<string, Dictionary<string, DateTime?>>();
             foreach (var rk in keys)
             {
                 try { AddKey(list, root, user, rk, disabled); }
@@ -90,38 +108,57 @@ namespace Lighter
             }
         }
 
-        static void AddKey(List<AutorunItem> list, RegistryKey root, UserProfile user, RunKey rk, Dictionary<string, HashSet<string>> disabled)
+        /// <summary>RunOnceEx: its values are in numbered sections, run once in their order.</summary>
+        static void AddOnceEx(List<AutorunItem> list, RegistryKey root, string cv, bool wow32)
+        {
+            string path = cv + OnceEx.Trim('\\');
+            try
+            {
+                using (var k = root.OpenSubKey(path))
+                    if (k != null)
+                        foreach (string section in k.GetSubKeyNames())
+                            AddKey(list, root, null, new RunKey(path + "\\" + section, null, @"HKLM\RunOnceEx\" + section, wow32, true), null);
+            }
+            catch { }
+        }
+
+        static void AddKey(List<AutorunItem> list, RegistryKey root, UserProfile user, RunKey rk, Dictionary<string, Dictionary<string, DateTime?>> disabled)
         {
             using (var k = root.OpenSubKey(rk.Path))
             {
                 if (k == null) return;
-                HashSet<string> off = null;
+                Dictionary<string, DateTime?> off = null;
                 if (rk.Approved != null && !disabled.TryGetValue(rk.Approved, out off))
                 {
                     try { off = StartupApproved.ReadDisabled(root, rk.Approved); }
-                    catch { off = new HashSet<string>(); }
+                    catch { off = new Dictionary<string, DateTime?>(); }
                     disabled[rk.Approved] = off;
                 }
                 foreach (string name in k.GetValueNames())
                 {
-                    if (name.Length == 0) continue;
+                    // Windows starts the nameless value of the key too (in RunOnceEx it is the title of the section).
+                    bool nameless = name.Length == 0;
+                    if (nameless && (rk.Path.IndexOf(OnceEx, StringComparison.OrdinalIgnoreCase) >= 0 || string.IsNullOrWhiteSpace(Convert.ToString(k.GetValue(""))))) continue;
+                    DateTime? since = null;
+                    bool isOff = !nameless && off != null && off.TryGetValue(name, out since);
                     var it = new AutorunItem
                     {
                         Kind = SourceKind.Registry,
-                        Name = name,
+                        Name = nameless ? L.T("(без имени)", "(no name)") : name,
                         // Unexpanded: %VAR% belongs to the entry's user (see Expand).
                         Command = Convert.ToString(k.GetValue(name, "", RegistryValueOptions.DoNotExpandEnvironmentNames)) ?? "",
                         User = user,
                         RegPath = rk.Path,
-                        ApprovedSub = rk.Approved,
+                        ApprovedSub = nameless ? null : rk.Approved,
                         ApprovedName = name,
                         RegLabel = rk.Label,
                         Wow32 = rk.Wow32,
                         Once = rk.Once,
                         // Policies\Run has no switch in Windows: delete only.
-                        CanToggle = rk.Approved != null,
+                        CanToggle = rk.Approved != null && !nameless,
                         CanDelete = true,
-                        Enabled = off == null || !off.Contains(name),
+                        Enabled = !isOff,
+                        DisabledSince = since,
                     };
                     list.Add(it);
                 }
@@ -138,10 +175,13 @@ namespace Lighter
                     if (k == null) throw new InvalidOperationException(L.T("Раздел реестра не найден.", "Registry key not found."));
                     object value = k.GetValue(it.ApprovedName, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
                     if (value == null) throw new InvalidOperationException(L.T("Запись уже удалена.", "The entry has already been deleted."));
-                    backup = Backup.ExportRegValue(root.Name + "\\" + it.RegPath, it.ApprovedName, value, k.GetValueKind(it.ApprovedName), null, it.User);
-                    k.DeleteValue(it.ApprovedName);
+                    backup = Backup.SaveValue(it, root.Name + "\\" + it.RegPath, it.ApprovedName, value, k.GetValueKind(it.ApprovedName));
+                    try { k.DeleteValue(it.ApprovedName); }
+                    catch { Backup.Discard(backup); throw; }
                 }
-                if (it.ApprovedSub != null) StartupApproved.Remove(root.Key, it.ApprovedSub, it.ApprovedName);
+                // (The entry is gone by now, whether or not Windows lets go of its switch.)
+                try { if (it.ApprovedSub != null) StartupApproved.Remove(root.Key, it.ApprovedSub, it.ApprovedName); }
+                catch (Exception ex) { if (!(ex is UnauthorizedAccessException || ex is System.IO.IOException || ex is System.Security.SecurityException)) throw; }
                 return backup;
             }
         }

@@ -1,11 +1,12 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Linq;
 using System.IO;
 
 namespace Lighter
 {
-    class ProcInfo : IRowInfo
+    class ProcInfo : IRowInfo, IIconRow
     {
         public int Pid;
         public string Name = "";
@@ -17,6 +18,7 @@ namespace Lighter
         public RowKind RowKind { get { return RowKind.Normal; } }
         public string IconPath { get { return Path; } }
         public int Dot { get { return Autorun ? 1 : 0; } }
+        public string Sign { get { return "@window"; } }
     }
 
     static class ProcessList
@@ -50,12 +52,28 @@ namespace Lighter
             return list;
         }
 
-        public static void Kill(int pid)
+        /// <summary>
+        /// Ends the process and waits until it is gone. The list may be minutes old: its number can belong to another
+        /// program by now, and that one is left alone.
+        /// </summary>
+        public static void Kill(ProcInfo pi)
         {
-            using (var p = Process.GetProcessById(pid))
+            Process p;
+            try { p = Process.GetProcessById(pi.Pid); }
+            catch (ArgumentException) { return; }   // it has ended by itself
+            using (p)
             {
-                p.Kill();
-                p.WaitForExit(3000);
+                string path = Native.GetProcessPath(pi.Pid);
+                string name = path.Length > 0 ? System.IO.Path.GetFileName(path) : p.ProcessName;
+                if (path != pi.Path || !string.Equals(name, pi.Name, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException(L.T("процесс уже завершился, его номер занял другой. Обновите список.", "it has already ended and another process has its number. Refresh the list."));
+                // (Windows does not mark these two, but without lsass it restarts and without winlogon the user is signed out.)
+                bool vital = new[] { "lsass.exe", "winlogon.exe" }.Any(n => string.Equals(path, System.IO.Path.Combine(Environment.SystemDirectory, n), StringComparison.OrdinalIgnoreCase));
+                if (vital || Native.IsCritical(pi.Pid))
+                    throw new InvalidOperationException(L.T("без этого процесса Windows перезагрузится или завершит сеанс.", "without it Windows restarts or signs the user out."));
+                try { p.Kill(); }
+                catch (InvalidOperationException) { return; }   // ended in between
+                if (!p.WaitForExit(3000)) throw new InvalidOperationException(L.T("не завершился за 3 секунды.", "did not end within 3 seconds."));
             }
         }
     }

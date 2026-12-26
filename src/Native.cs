@@ -112,24 +112,42 @@ namespace Lighter
             finally { CloseServiceHandle(scm); }
         }
 
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool IsProcessCritical(IntPtr process, out bool critical);
+
+        /// <summary>Windows stops with a blue screen when this process ends.</summary>
+        public static bool IsCritical(int pid)
+        {
+            IntPtr h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+            if (h == IntPtr.Zero) return false;
+            try { bool c; return IsProcessCritical(h, out c) && c; }
+            finally { CloseHandle(h); }
+        }
+
         public static string GetProcessPath(int pid)
         {
             IntPtr h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
             if (h == IntPtr.Zero) return "";
             try
             {
-                var sb = new StringBuilder(1024);
+                var sb = new StringBuilder(32768);
                 int size = sb.Capacity;
                 return QueryFullProcessImageName(h, 0, sb, ref size) ? sb.ToString(0, size) : "";
             }
             finally { CloseHandle(h); }
         }
 
-        /// <summary>Returns the shell's small icon for a file, or null.</summary>
-        public static Bitmap GetSmallIcon(string path)
+        /// <summary>Returns the shell's small (16 px, more at a larger scale) or large (32 px) icon for a file, or null.</summary>
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        static extern uint ExtractIconExW(string file, int index, IntPtr[] large, IntPtr[] small, uint count);
+
+        /// <summary>The program brings an icon of its own (otherwise Windows shows the same one for all of them).</summary>
+        public static bool HasIcon(string path) { return ExtractIconExW(path, -1, null, null, 0) > 0; }
+
+        public static Bitmap GetIcon(string path, bool large)
         {
             var info = new SHFILEINFO();
-            IntPtr r = SHGetFileInfo(path, 0, ref info, (uint)Marshal.SizeOf(info), SHGFI_ICON | SHGFI_SMALLICON);
+            IntPtr r = SHGetFileInfo(path, 0, ref info, (uint)Marshal.SizeOf(info), large ? SHGFI_ICON : SHGFI_ICON | SHGFI_SMALLICON);
             if (r == IntPtr.Zero || info.hIcon == IntPtr.Zero) return null;
             try
             {

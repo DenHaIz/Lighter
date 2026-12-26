@@ -20,6 +20,7 @@ namespace Lighter
             var ours = ReadRecords();
             using (var hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
             {
+                var told = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 var instancesRunning = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
                 foreach (var sc in ServiceController.GetServices())
                 {
@@ -42,13 +43,14 @@ namespace Lighter
                         ServiceStartMode mode;
                         try { mode = sc.StartType; }
                         catch { continue; }
+                        told.Add(sc.ServiceName);
                         bool disabledByUs = mode == ServiceStartMode.Disabled && ours.ContainsKey(sc.ServiceName);
                         if (mode != ServiceStartMode.Automatic && !disabledByUs) continue;
 
                         bool? running = null;
                         try { running = sc.Status == ServiceControllerStatus.Running; }
                         catch { }
-                        var it = FromRegistry(hklm, sc.ServiceName, sc.DisplayName, mode == ServiceStartMode.Automatic, ours);
+                        var it = FromRegistry(hklm, sc.ServiceName, sc.DisplayName, mode == ServiceStartMode.Automatic, ours);   // (never throws for one service)
                         it.Running = running;
                         list.Add(it);
                     }
@@ -63,17 +65,27 @@ namespace Lighter
                             {
                                 int start;
                                 string display;
+                                bool perUser;
                                 using (var k = services.OpenSubKey(name))
                                 {
                                     if (k == null) continue;
                                     int type = ToInt(k.GetValue("Type"), 0);
-                                    if ((type & SERVICE_USER_SERVICE) == 0 || (type & SERVICE_USERSERVICE_INSTANCE) != 0) continue;
+                                    perUser = (type & SERVICE_USER_SERVICE) != 0;
+                                    // A service may be closed even to administrators: Windows then does not tell of it, and starts
+                                    // it all the same. (0x30: programs, not drivers.)
+                                    if ((type & SERVICE_USERSERVICE_INSTANCE) != 0 || !perUser && ((type & 0x30) == 0 || told.Contains(name) || k.GetValue("DeleteFlag") != null)) continue;
                                     start = ToInt(k.GetValue("Start"), 3);
                                     display = Convert.ToString(k.GetValue("DisplayName")) ?? name;
                                 }
                                 bool disabledByUs = start == 4 && ours.ContainsKey(name);
                                 if (start != 2 && !disabledByUs) continue;
                                 var it = FromRegistry(hklm, name, Native.LoadIndirect(display) ?? name, start == 2, ours);
+                                if (!perUser)
+                                {
+                                    it.AlwaysShow = true;
+                                    list.Add(it);
+                                    continue;
+                                }
                                 it.PerUser = true;
                                 it.Account = "";   // each instance runs as the user who is logged on
                                 bool run;
@@ -101,6 +113,7 @@ namespace Lighter
                         account = Convert.ToString(k.GetValue("ObjectName")) ?? "";
                         using (var p = k.OpenSubKey("Parameters"))
                             if (p != null) dll = p.GetValue("ServiceDll") as string;
+                        dll = dll ?? k.GetValue("ServiceDll") as string;
                     }
                 }
             }
@@ -119,11 +132,23 @@ namespace Lighter
                 CanToggle = true,
                 CanDelete = false,
             };
-            it.ExePath = PathUtil.ExtractExe(image);
+            try { it.ExePath = PathUtil.ExtractExe(image); }
+            catch { it.ExePath = ""; }
             it.FileExists = image.Length == 0 || PathUtil.SafeExists(it.ExePath);
             // svchost-hosted services: the DLL tells who actually made the service.
-            if (dll != null) dll = Environment.ExpandEnvironmentVariables(dll);
-            it.SignPath = PathUtil.SafeExists(dll) ? dll : it.ExePath;
+            it.SignPath = it.ExePath;
+            if (!string.IsNullOrWhiteSpace(dll))
+            {
+                dll = PathUtil.InSystem(Environment.ExpandEnvironmentVariables(dll.Trim().Trim('"')));
+                if (PathUtil.SafeExists(dll)) it.SignPath = dll;
+                else if (it.ExePath.EndsWith("\\svchost.exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    // (Signed is only the host then: that says nothing of the service.)
+                    it.SignPath = dll;
+                    it.FileExists = false;
+                    it.AlwaysShow = true;
+                }
+            }
             it.Publisher = PathUtil.GetPublisher(it.SignPath);
             it.Account = Accounts.Name(account);
             return it;
@@ -167,23 +192,42 @@ namespace Lighter
         {
             string orig;
             bool delayed = enabled && ReadRecords().TryGetValue(it.ServiceName, out orig) ? orig == "delayed" : it.Delayed;
-            if (it.PerUser) SetTemplateStart(it.ServiceName, enabled ? 2 : 4, enabled ? (bool?)delayed : null);
-            else Native.SetServiceStart(it.ServiceName, enabled ? Native.SERVICE_AUTO_START : Native.SERVICE_DISABLED,
-                enabled ? (bool?)delayed : null);
-
-            // The note of the original start type is written only once the change has worked.
+            // The note comes first: a disabled service is listed only by its note, and without one could not be turned on again here.
             if (!enabled)
-            {
                 using (var k = Registry.LocalMachine.CreateSubKey(RecordKey))
                     k.SetValue(it.ServiceName, it.Delayed ? "delayed" : "auto");
-            }
-            else
+            try
             {
-                using (var k = Registry.LocalMachine.OpenSubKey(RecordKey, true))
-                    if (k != null) k.DeleteValue(it.ServiceName, false);
+                if (it.PerUser) SetTemplateStart(it.ServiceName, enabled ? 2 : 4, enabled ? (bool?)delayed : null);
+                else Native.SetServiceStart(it.ServiceName, enabled ? Native.SERVICE_AUTO_START : Native.SERVICE_DISABLED,
+                    enabled ? (bool?)delayed : null);
+            }
+            catch
+            {
+                if (!enabled) DropRecord(it.ServiceName);
+                throw;
+            }
+            if (enabled)
+            {
+                DropRecord(it.ServiceName);
                 it.Delayed = delayed;
             }
             it.Enabled = enabled;
+        }
+
+        static void DropRecord(string service)
+        {
+            using (var k = Registry.LocalMachine.OpenSubKey(RecordKey, true))
+                if (k != null) k.DeleteValue(service, false);
+        }
+
+        /// <summary>Automatic start right away or a couple of minutes later, when Windows is less busy.</summary>
+        public static void SetDelayed(AutorunItem it, bool delayed)
+        {
+            if (!it.Enabled) throw new InvalidOperationException(L.T("Служба отключена.", "The service is disabled."));
+            if (it.PerUser) SetTemplateStart(it.ServiceName, 2, delayed);
+            else Native.SetServiceStart(it.ServiceName, Native.SERVICE_AUTO_START, delayed);
+            it.Delayed = delayed;
         }
 
         /// <summary>
@@ -197,7 +241,8 @@ namespace Lighter
             {
                 if (k == null) throw new InvalidOperationException(L.T("Служба не найдена.", "Service not found."));
                 k.SetValue("Start", start, RegistryValueKind.DWord);
-                if (delayed.HasValue) k.SetValue("DelayedAutostart", delayed.Value ? 1 : 0, RegistryValueKind.DWord);
+                // (No value means "at once": it is not added just to say so.)
+                if (delayed.HasValue && (delayed.Value || k.GetValue("DelayedAutostart") != null)) k.SetValue("DelayedAutostart", delayed.Value ? 1 : 0, RegistryValueKind.DWord);
             }
         }
     }

@@ -29,7 +29,7 @@ namespace Lighter
 
         class StartupTask
         {
-            public string TaskId, Exe, DisplayName;
+            public string TaskId, Exe, DisplayName, Logo;
             public bool EnabledByDefault;
         }
 
@@ -109,6 +109,7 @@ namespace Lighter
                         CanDelete = false,
                     };
                     it.FileExists = PathUtil.SafeExists(it.ExePath);
+                    if (it.FileExists && t.Logo != null && !Native.HasIcon(it.ExePath)) it.LogoPath = t.Logo;
                     it.Publisher = PathUtil.GetPublisher(it.ExePath);
                     list.Add(it);
                 }
@@ -171,6 +172,14 @@ namespace Lighter
             string packageName = fullName.Split('_')[0];
             var identity = doc.SelectSingleNode("//*[local-name()='Package']/*[local-name()='Identity']") as XmlElement;
             p.Publisher = identity != null ? CommonName(identity.GetAttribute("Publisher")) : "";
+            Guid code;
+            if (Guid.TryParse(p.Publisher, out code))
+            {
+                // The Store signs some packages with the developer's number: their name is in the manifest.
+                var shown = doc.SelectSingleNode("//*[local-name()='Package']/*[local-name()='Properties']/*[local-name()='PublisherDisplayName']");
+                string who = shown != null ? Resolve(shown.InnerText.Trim(), fullName, packageName) : null;
+                if (!string.IsNullOrEmpty(who)) p.Publisher = who;
+            }
             var props = doc.SelectSingleNode("//*[local-name()='Package']/*[local-name()='Properties']/*[local-name()='DisplayName']");
             string packageTitle = props != null ? Resolve(props.InnerText.Trim(), fullName, packageName) : null;
 
@@ -195,11 +204,32 @@ namespace Lighter
                     TaskId = task.GetAttribute("TaskId"),
                     Exe = exe.Length > 0 ? Path.Combine(dir, exe) : "",
                     DisplayName = name,
+                    Logo = Logo(dir, app),
                     EnabledByDefault = string.Equals(task.GetAttribute("Enabled"), "true", StringComparison.OrdinalIgnoreCase),
                 });
             }
             p.Tasks.RemoveAll(t => string.IsNullOrEmpty(t.TaskId));
             return p;
+        }
+
+        /// <summary>The small picture of an application, in the size nearest to what the lists draw; null: none.</summary>
+        static string Logo(string dir, XmlElement app)
+        {
+            var ve = app != null ? app.SelectSingleNode("*[local-name()='VisualElements']") as XmlElement : null;
+            string rel = ve != null ? ve.GetAttribute("Square44x44Logo") : "";
+            if (rel.Length == 0) return null;
+            try
+            {
+                string whole = Path.Combine(dir, rel), stem = Path.GetFileNameWithoutExtension(whole), folder = Path.GetDirectoryName(whole);
+                foreach (string end in new[] { ".targetsize-32_altform-unplated", ".targetsize-48_altform-unplated", ".targetsize-24_altform-unplated", ".targetsize-32", ".targetsize-48",
+                                               ".targetsize-24", ".scale-100", ".scale-200", ".scale-150", ".scale-125", "" })
+                {
+                    string file = Path.Combine(folder, stem + end + ".png");
+                    if (File.Exists(file)) return file;
+                }
+            }
+            catch (ArgumentException) { }
+            return null;
         }
 
         static XmlElement Ancestor(XmlNode n, string localName)

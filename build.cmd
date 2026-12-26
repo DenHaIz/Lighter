@@ -13,7 +13,7 @@ if not exist "%CSC%" (
 if not exist bin mkdir bin
 if not exist obj mkdir obj
 
-set "OPTS=/nologo /preferreduilang:en-US /codepage:65001 /optimize+ /platform:anycpu"
+set "OPTS=/nologo /preferreduilang:en-US /codepage:65001 /optimize+ /platform:anycpu /unsafe"
 set "REFS=/r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.ServiceProcess.dll /r:System.Xml.dll"
 
 rem 1. The .exe icon is drawn by the same code as the in-app logo (src\Logo.cs).
@@ -30,6 +30,12 @@ rem build.cmd dev: also bin\Lighter.dev.exe that runs without elevation (for tes
 if /i "%~1"=="dev" (
   powershell -NoProfile -Command "(Get-Content app.manifest) -replace 'requireAdministrator','asInvoker' | Set-Content obj\dev.manifest -Encoding UTF8"
   "%CSC%" %OPTS% /target:winexe /out:bin\Lighter.dev.exe /win32manifest:obj\dev.manifest /win32icon:obj\app.ico %REFS% src\*.cs
+  if errorlevel 1 goto failed
+)
+
+rem build.cmd test: also bin\Lighter.test.exe, the checks in tests\ (for a test PC, see the note there).
+if /i "%~1"=="test" (
+  "%CSC%" %OPTS% /nowarn:0649,0108,1701 /main:Lighter.Tests /target:exe /out:bin\Lighter.test.exe %REFS% src\*.cs tests\Tests.cs
   if errorlevel 1 goto failed
 )
 

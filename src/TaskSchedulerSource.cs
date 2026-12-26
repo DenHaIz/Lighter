@@ -25,9 +25,13 @@ namespace Lighter
             return svc;
         }
 
+        /// <summary>For the paths of tasks that run as somebody (one reading at a time).</summary>
+        static List<UserProfile> people = new List<UserProfile>();
+
         public static List<AutorunItem> Load()
         {
             var list = new List<AutorunItem>();
+            try { people = UserProfile.All(); } catch { people = new List<UserProfile>(); }
             object svc = Connect();
             try { Walk(Com.Call(svc, "GetFolder", "\\"), "\\", list); }
             finally { Com.Release(svc); }
@@ -96,7 +100,8 @@ namespace Lighter
 
         static bool IsSystemFolder(string folderPath)
         {
-            return folderPath.StartsWith("\\Microsoft", StringComparison.OrdinalIgnoreCase);
+            // (Not "\\MicrosoftUpdate": anybody may make a folder that only looks like it.)
+            return (folderPath + "\\").StartsWith("\\Microsoft\\", StringComparison.OrdinalIgnoreCase);
         }
 
         static bool InWindows(string path)
@@ -107,6 +112,27 @@ namespace Lighter
         class ExecAction
         {
             public string Command, Exe;
+            /// <summary>A program of Windows that is told to run something else from outside Windows, or something that is not a file.</summary>
+            public bool Foreign;
+            public bool Outside { get { return !InWindows(Exe) || Foreign; } }
+        }
+
+        /// <summary>
+        /// %LOCALAPPDATA% in a task means the folder of whoever the task runs as, not of the administrator. A task for a
+        /// group ("Users") runs for each of them: one who has the file is taken.
+        /// </summary>
+        static UserProfile RunsFor(XmlElement root, string command)
+        {
+            var principal = Child(Child(root, "Principals"), "Principal");
+            string id = principal == null ? "" : Text(principal, "UserId");
+            if (id.Length > 0)
+            {
+                string name = Accounts.Name(id);
+                return people.FirstOrDefault(u => string.Equals(u.Sid, id, StringComparison.OrdinalIgnoreCase))
+                    ?? (id.StartsWith("S-1-", StringComparison.OrdinalIgnoreCase) ? null : people.FirstOrDefault(u => string.Equals(u.AccountName, name, StringComparison.OrdinalIgnoreCase)));
+            }
+            if (command.IndexOf('%') < 0) return null;
+            return people.FirstOrDefault(u => PathUtil.SafeExists(PathUtil.ExtractExe(u.ExpandPath(command))));
         }
 
         static TaskTriggers TriggerFlag(string localName)
@@ -166,22 +192,42 @@ namespace Lighter
             // Every <Exec> action (an action may carry an id: <Exec id="…">); the one that runs something from
             // outside Windows is what the task is judged by.
             var execs = new List<ExecAction>();
-            string comClass = null;
+            string comClass = null, comFile = "";
+            var classes = new List<string>();
+            UserProfile runsFor = null;
             foreach (var a in Children(Child(root, "Actions")))
             {
                 if (a.LocalName == "Exec")
                 {
                     string path = Text(a, "Command"), args = Text(a, "Arguments"), dir = Text(a, "WorkingDirectory");
                     string cmd = PathUtil.Quote(path) + (args.Length > 0 ? " " + args : "");
-                    string workDir = dir.Length > 0 ? Environment.ExpandEnvironmentVariables(dir.Trim('"')) : null;
-                    execs.Add(new ExecAction { Command = cmd, Exe = PathUtil.ExtractExe(cmd, workDir) });
+                    var whose = RunsFor(root, cmd);
+                    Func<string, string> full = s => whose != null ? whose.ExpandPath(s) : Environment.ExpandEnvironmentVariables(s);
+                    var exec = new ExecAction { Command = cmd, Exe = PathUtil.ExtractExe(full(cmd), dir.Length > 0 ? full(dir.Trim('"')) : null) };
+                    if (PathUtil.IsLauncher(exec.Exe))
+                    {
+                        bool outside;
+                        string file = PathUtil.FileInArgs(full(cmd), out outside);
+                        exec.Foreign = outside || !InWindows(file);
+                    }
+                    if (whose != null && runsFor == null) runsFor = whose;
+                    execs.Add(exec);
                 }
-                else if (a.LocalName == "ComHandler" && comClass == null) comClass = Text(a, "ClassId");
+                else if (a.LocalName == "ComHandler") classes.Add(Text(a, "ClassId"));
             }
-            var main = execs.FirstOrDefault(e => !InWindows(e.Exe)) ?? execs.FirstOrDefault();
+            var main = execs.FirstOrDefault(e => !InWindows(e.Exe)) ?? execs.FirstOrDefault(e => e.Foreign) ?? execs.FirstOrDefault();
+            // A COM handler runs a DLL: its signature tells whose task it is.
+            if (main == null && classes.Count > 0)
+            {
+                comClass = classes.FirstOrDefault(c => !InWindows(ComServer(c))) ?? classes[0];
+                comFile = ComServer(comClass);
+            }
+            // Something else from outside Windows besides that one: no signature of a single file speaks for the task.
+            bool mixed = execs.Any(e => e != main && e.Outside) || (main != null || classes.Count > 1) && classes.Any(c => !InWindows(ComServer(c)));
 
             // \Microsoft: only what starts at logon/boot, or what runs a program from outside Windows.
-            if (system && (triggers & (TaskTriggers.Logon | TaskTriggers.Boot)) == 0 && (main == null || InWindows(main.Exe)))
+            if (system && !mixed && (triggers & (TaskTriggers.Logon | TaskTriggers.Boot)) == 0
+                && (main != null ? !main.Outside : comFile.Length == 0 || InWindows(comFile)))
                 return null;
 
             string cmdText = "", exe = "", signPath = "";
@@ -194,8 +240,7 @@ namespace Lighter
             else if (comClass != null)
             {
                 cmdText = "COM " + comClass;
-                // A COM handler runs a DLL: its signature tells whose task it is.
-                signPath = ComServer(comClass);
+                signPath = comFile;
                 if (signPath.Length == 0) isSystem = system;   // nothing to check: trust the folder
             }
 
@@ -211,7 +256,10 @@ namespace Lighter
                 TaskFolder = folderPath,
                 Triggers = triggers,
                 RunAs = RunAsName(root),
-                IsSystem = isSystem,
+                RunsFor = runsFor,
+                KeepsPassword = Text(Child(Child(root, "Principals"), "Principal"), "LogonType").EndsWith("Password", StringComparison.OrdinalIgnoreCase),
+                IsSystem = isSystem && !mixed,
+                AlwaysShow = mixed,
                 CanToggle = true,
                 CanDelete = true,
             };
@@ -225,15 +273,21 @@ namespace Lighter
             return it;
         }
 
-        /// <summary>The DLL registered for a COM class (InprocServer32), or "".</summary>
+        /// <summary>The file registered for a COM class (a DLL, or a program of its own), or "".</summary>
         static string ComServer(string clsid)
         {
             try
             {
                 using (var hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
                 using (var k = hklm.OpenSubKey(@"SOFTWARE\Classes\CLSID\" + clsid.Trim() + @"\InprocServer32"))
+                using (var x = hklm.OpenSubKey(@"SOFTWARE\Classes\CLSID\" + clsid.Trim() + @"\LocalServer32"))
                 {
-                    string dll = k == null ? null : k.GetValue("") as string;
+                    string dll = k == null ? null : k.GetValue("") as string, exe = x == null ? null : x.GetValue("") as string;
+                    if (string.IsNullOrEmpty(dll) && !string.IsNullOrEmpty(exe))
+                    {
+                        exe = PathUtil.ExtractExe(exe);
+                        return PathUtil.SafeExists(exe) ? exe : "";
+                    }
                     if (string.IsNullOrEmpty(dll)) return "";
                     dll = Environment.ExpandEnvironmentVariables(dll.Trim('"'));
                     if (!Path.IsPathRooted(dll)) dll = Path.Combine(Environment.SystemDirectory, dll);
@@ -297,6 +351,48 @@ namespace Lighter
             finally { Com.Release(svc); }
         }
 
+        public static bool Exists(string taskPath)
+        {
+            object svc = Connect();
+            try { Com.Release(GetTask(svc, taskPath)); return true; }
+            catch (FileNotFoundException) { return false; }
+            catch (DirectoryNotFoundException) { return false; }
+            finally { Com.Release(svc); }
+        }
+
+        /// <summary>A task as it is now.</summary>
+        public static string Definition(string taskPath, out bool enabled)
+        {
+            object svc = Connect();
+            try
+            {
+                object task = GetTask(svc, taskPath);
+                try { enabled = (bool)Com.Get(task, "Enabled"); return (string)Com.Get(task, "Xml"); }
+                finally { Com.Release(task); }
+            }
+            finally { Com.Release(svc); }
+        }
+
+        /// <summary>Registers a task from its saved definition (its folder is made anew if it is gone).</summary>
+        public static void Create(string taskPath, string xml)
+        {
+            object svc = Connect();
+            try
+            {
+                object root = Com.Call(svc, "GetFolder", "\\");
+                try { Com.Release(Com.Call(root, "RegisterTask", taskPath, xml, 6 /* TASK_CREATE_OR_UPDATE */, null, null, 0 /* the logon type is in the definition */)); }
+                catch (Exception ex)
+                {
+                    if (ex.HResult != unchecked((int)0x8007052E) /* ERROR_LOGON_FAILURE */) throw;
+                    throw new InvalidOperationException(L.T("Задание работало с сохранённым паролем, которого в копии нет. Импортируйте файл копии в Планировщике Windows и введите пароль.",
+                        "The task ran with a saved password, which is not in the copy. Import the copy's file in Windows Task Scheduler and enter the password."));
+                }
+                finally { Com.Release(root); }
+                Com.Release(GetTask(svc, taskPath));   // throws when it is not there after all
+            }
+            finally { Com.Release(svc); }
+        }
+
         public static string Delete(AutorunItem it)
         {
             object svc = Connect();
@@ -306,12 +402,16 @@ namespace Lighter
                 string xml;
                 try { xml = (string)Com.Get(task, "Xml"); }
                 finally { Com.Release(task); }
-                string backup = Backup.SaveText(it.Name, ".xml", xml);
-                int slash = it.TaskPath.LastIndexOf('\\');
-                string folderPath = slash <= 0 ? "\\" : it.TaskPath.Substring(0, slash);
-                object folder = Com.Call(svc, "GetFolder", folderPath);
-                try { Com.Call(folder, "DeleteTask", it.TaskPath.Substring(slash + 1), 0); }
-                finally { Com.Release(folder); }
+                string backup = Backup.SaveTask(it, xml);
+                try
+                {
+                    int slash = it.TaskPath.LastIndexOf('\\');
+                    string folderPath = slash <= 0 ? "\\" : it.TaskPath.Substring(0, slash);
+                    object folder = Com.Call(svc, "GetFolder", folderPath);
+                    try { Com.Call(folder, "DeleteTask", it.TaskPath.Substring(slash + 1), 0); }
+                    finally { Com.Release(folder); }
+                }
+                catch { Backup.Discard(backup); throw; }
                 return backup;
             }
             finally { Com.Release(svc); }

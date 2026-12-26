@@ -74,11 +74,13 @@ namespace Lighter
             g.TranslateTransform(box.X, box.Y);
             g.ScaleTransform(size / 256f, size / 256f);
 
-            // Small icons get a heavier ring and fewer dashes so the mark stays readable.
+            // Small icons get a heavier ring and fewer dashes so the mark stays readable. The smallest (the title bar) have a
+            // wide thin ring instead: the feather is what the mark is known by, and it needs the room.
             float look = shown > 0 ? shown : size;
-            float ring = look < 24 ? 194 : 170;
-            float stroke = look < 24 ? 31 : (look < 40 ? 22 : 16);
-            int dashes = look < 24 ? 3 : (look < 32 ? 4 : (look < 48 ? 5 : 7));
+            bool tiny = look < 24;
+            float ring = tiny ? 232 : look < 32 ? 200 : 170;
+            float stroke = tiny ? 256 * 1.25f / look : (look < 40 ? 22 : 16);
+            int dashes = tiny ? 3 : (look < 32 ? 4 : (look < 48 ? 5 : 7));
             float radius = ring / 2 - stroke / 2;
             var arc = new RectangleF(128 - radius, 128 - radius, radius * 2, radius * 2);
             using (var pen = new Pen(Mark, stroke) { StartCap = LineCap.Flat, EndCap = LineCap.Flat })
@@ -117,14 +119,29 @@ namespace Lighter
             "#.........",
         };
 
+        /// <summary>The same feather for 16 to 23 px: each square is one pixel of the screen.</summary>
+        static readonly string[] SmallFeather =
+        {
+            "......#",
+            "....###",
+            "..##.##",
+            ".##.##.",
+            ".#.##..",
+            ".#.....",
+            "#......",
+        };
+
         /// <summary>inner: radius of the ring's hole (in the 256 box); the feather fills most of it.</summary>
         static void DrawFeather(Graphics g, float inner, float look)
         {
+            bool tiny = look < 24;
+            var Feather = tiny ? SmallFeather : Logo.Feather;
             int n = Feather.Length, w = Feather[0].Length;
-            // Fewer, fatter "pixels" would not be pixels any more: below 24 px the hole is too small to read.
-            if (look < 24) return;
-            float cell = (float)Math.Floor(inner * 1.38f / n);
+            // (Up to 39 px each of its squares is one pixel of the screen, on whole pixels, or it would be a blur.)
+            bool sharp = look < 40;
+            float cell = sharp ? 256 / look : (float)Math.Floor(inner * 1.38f / n);
             float ox = 128 - cell * w / 2f, oy = 128 - cell * n / 2f;
+            if (sharp) { ox = (float)Math.Round(ox / cell) * cell; oy = (float)Math.Round(oy / cell) * cell; }
             using (var path = new GraphicsPath { FillMode = FillMode.Winding })
             {
                 for (int y = 0; y < n; y++)

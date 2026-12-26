@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
@@ -10,7 +11,12 @@ namespace Lighter
         public bool IsDark;
         public Color Bg, Surface, SurfaceAlt, Hover, Pressed, Border;
         public Color Text, TextDim, Accent, AccentText, Selected, SelectedInactive;
+        /// <summary>(As letters each of them is readable on every background of the palette: 4.5 : 1 or more.)</summary>
         public Color Danger, Success, Warning;
+        /// <summary>The accent for letters: the accent itself is too dark for them on a dark background.</summary>
+        public Color AccentInk;
+        /// <summary>The warning's yellow for what is drawn, not written: scales, dots, signs.</summary>
+        public Color Amber;
     }
 
     static class Theme
@@ -23,9 +29,9 @@ namespace Lighter
             IsDark = true,
             Bg = Hex(0x1B1C1F), Surface = Hex(0x232428), SurfaceAlt = Hex(0x2B2D31),
             Hover = Hex(0x33353B), Pressed = Hex(0x3D4048), Border = Hex(0x393B41),
-            Text = Hex(0xE6E7EA), TextDim = Hex(0x9A9DA6), Accent = Hex(0x8B5CF6), AccentText = Color.White,
+            Text = Hex(0xE6E7EA), TextDim = Hex(0xB2B5BE), Accent = Hex(0x7F50EE), AccentInk = Hex(0xB9A5FC), AccentText = Color.White,
             Selected = Hex(0x3B2E66), SelectedInactive = Hex(0x34373E),
-            Danger = Hex(0xFF6B6B), Success = Hex(0x3DD68C), Warning = Hex(0xF5B83D),
+            Danger = Hex(0xFF8A80), Success = Hex(0x3DD68C), Warning = Hex(0xF5B83D), Amber = Hex(0xF5B83D),
         };
 
         public static readonly Palette Light = new Palette
@@ -33,9 +39,9 @@ namespace Lighter
             IsDark = false,
             Bg = Hex(0xF3F4F6), Surface = Hex(0xFFFFFF), SurfaceAlt = Hex(0xEDEEF1),
             Hover = Hex(0xE4E6EB), Pressed = Hex(0xD7DAE0), Border = Hex(0xD9DCE2),
-            Text = Hex(0x1F2328), TextDim = Hex(0x6B7280), Accent = Hex(0x7C3AED), AccentText = Color.White,
+            Text = Hex(0x1F2328), TextDim = Hex(0x545C69), Accent = Hex(0x7C3AED), AccentInk = Hex(0x6A2BD9), AccentText = Color.White,
             Selected = Hex(0xEDE5FE), SelectedInactive = Hex(0xE6E8EC),
-            Danger = Hex(0xD93636), Success = Hex(0x16A34A), Warning = Hex(0xD97706),
+            Danger = Hex(0xB42318), Success = Hex(0x127A39), Warning = Hex(0x9F4A06), Amber = Hex(0xD97706),
         };
 
         public static Palette Current = Dark;
@@ -44,60 +50,69 @@ namespace Lighter
         public static float Scale = 1f;
         /// <summary>Monitor DPI scale (1 = 96 dpi).</summary>
         public static float Dpi = 1f;
-        /// <summary>Interface zoom that follows the window size (1 = default window, up to MaxZoom).</summary>
+        /// <summary>Interface zoom (1 = default window): follows the window's size, or the size picked in the menu.</summary>
         public static float Zoom = 1f;
-        public const float MaxZoom = 1.6f;
-        public static Font UiFont, UiBold, SmallFont, TitleFont, HeadFont, BigFont, Glyph, GlyphSmall, GlyphLarge, GlyphHuge;
-        public static bool HasGlyphs;
+        public const float MinZoom = 0.8f, MaxZoom = 2f;
+        public static Font UiFont, UiBold, SmallFont, TitleFont, HeadFont, BigFont;
+        /// <summary>The cards at the left of a page: a step larger than what stands beside them.</summary>
+        public static Font LeadFont, LeadBold;
 
-        // One font set per zoom step, kept: controls switch between them and old ones stay valid.
-        static readonly System.Collections.Generic.Dictionary<int, Font[]> fontSets = new System.Collections.Generic.Dictionary<int, Font[]>();
+        /// <summary>What each font is for, in the order of the fields above: its face and its size at zoom 1 (points).</summary>
+        static readonly string[] Faces = { "Segoe UI", "Segoe UI Semibold", "Segoe UI", "Segoe UI Semibold", "Segoe UI Semibold", "Segoe UI Semibold", "Segoe UI", "Segoe UI Semibold" };
+        static readonly float[] Points = { 9.5f, 9.5f, 9.5f, 13f, 11f, 24f, 10.5f, 11.5f };
+        // Windows draws letters in whole pixels: one font for each height, kept. Between two zoom steps most fonts stay the
+        // very same, and with them everything that was measured.
+        static readonly System.Collections.Generic.Dictionary<int, Font> fonts = new System.Collections.Generic.Dictionary<int, Font>();
+        static readonly System.Collections.Generic.Dictionary<Font, int> roles = new System.Collections.Generic.Dictionary<Font, int>(new Same());
+
+        /// <summary>
+        /// That very font. By value, body text at one zoom equals the larger lead text at a smaller one: whichever came
+        /// last took the role of both, and after some resizing all of the text stayed a step too large.
+        /// </summary>
+        sealed class Same : System.Collections.Generic.IEqualityComparer<Font>
+        {
+            public bool Equals(Font a, Font b) { return ReferenceEquals(a, b); }
+            public int GetHashCode(Font f) { return System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(f); }
+        }
 
         public static void Init(float dpiScale)
         {
             Dpi = dpiScale;
             Zoom = 0;
             SetZoom(1f);
-            HasGlyphs = Glyph.Name == "Segoe MDL2 Assets";
             Current = Settings.Theme == "light" ? Light : Dark;
         }
 
         /// <summary>Switches sizes and fonts to the given zoom; false when it is already in effect.</summary>
         public static bool SetZoom(float zoom)
         {
-            zoom = (float)Math.Round(Math.Max(1f, Math.Min(MaxZoom, zoom)) * 20) / 20;
+            zoom = (float)Math.Round(Math.Max(MinZoom, Math.Min(MaxZoom, zoom)) * 100) / 100;
             if (Math.Abs(zoom - Zoom) < 0.001f) return false;
             Zoom = zoom;
             Scale = Dpi * zoom;
-            int key = (int)Math.Round(zoom * 100);
-            Font[] f;
-            if (!fontSets.TryGetValue(key, out f))
-            {
-                // Font sizes are in points, which GDI already scales by DPI: only the zoom applies here.
-                f = new[]
-                {
-                    new Font("Segoe UI", 9.5f * zoom), new Font("Segoe UI Semibold", 9.5f * zoom), new Font("Segoe UI", 9f * zoom),
-                    new Font("Segoe UI Semibold", 13f * zoom), new Font("Segoe UI Semibold", 11f * zoom), new Font("Segoe UI Semibold", 24f * zoom),
-                    new Font("Segoe MDL2 Assets", 10f * zoom), new Font("Segoe MDL2 Assets", 8f * zoom),
-                    new Font("Segoe MDL2 Assets", 14f * zoom), new Font("Segoe MDL2 Assets", 26f * zoom),
-                };
-                fontSets[key] = f;
-            }
-            UiFont = f[0]; UiBold = f[1]; SmallFont = f[2]; TitleFont = f[3]; HeadFont = f[4]; BigFont = f[5];
-            Glyph = f[6]; GlyphSmall = f[7]; GlyphLarge = f[8]; GlyphHuge = f[9];
+            UiFont = FontOf(0); UiBold = FontOf(1); SmallFont = FontOf(2); TitleFont = FontOf(3); HeadFont = FontOf(4); BigFont = FontOf(5);
+            LeadFont = FontOf(6); LeadBold = FontOf(7);
             return true;
+        }
+
+        static Font FontOf(int role)
+        {
+            // (Windows takes the next whole pixel; a quarter less asks for exactly this one.)
+            int px = (int)Math.Round(Math.Ceiling(Points[role] * Dpi * 96 / 72 - 0.01) * Zoom), key = px * 16 + role;
+            Font f;
+            if (!fonts.TryGetValue(key, out f))
+            {
+                fonts[key] = f = new Font(Faces[role], (px - 0.25f) * 72 / (96 * Dpi));
+                roles[f] = role;
+            }
+            return f;
         }
 
         /// <summary>The same font role (body, bold, small...) at the current zoom; other fonts are returned as they are.</summary>
         public static Font Remap(Font font)
         {
-            Font[] now = fontSets[(int)Math.Round(Zoom * 100)];
-            foreach (var set in fontSets.Values)
-            {
-                int i = Array.IndexOf(set, font);
-                if (i >= 0) return now[i];
-            }
-            return font;
+            int role;
+            return roles.TryGetValue(font, out role) ? FontOf(role) : font;
         }
 
         public static int S(int v)
@@ -105,7 +120,7 @@ namespace Lighter
             return (int)Math.Round(v * Scale);
         }
 
-        /// <summary>Dark is the default; the choice is remembered in HKCU\Software\Lighter.</summary>
+        /// <summary>Dark is the default; the choice is remembered.</summary>
         public static void Save()
         {
             Settings.Theme = Current.IsDark ? "dark" : "light";
@@ -141,11 +156,49 @@ namespace Lighter
                 g.FillPath(b, path);
         }
 
+        /// <summary>
+        /// FillRound for large opaque areas (cards, the drop area): the body as plain rectangles and only the
+        /// four corners anti-aliased. Same picture, but an anti-aliased fill of a whole card cost ~8 ms a paint
+        /// at 150 %; this is well under one.
+        /// </summary>
+        public static void FillRoundFast(Graphics g, Color color, RectangleF r, float radius)
+        {
+            float d = Math.Min(radius * 2, Math.Min(r.Width, r.Height));
+            if (color.A < 255 || d <= 1 || r.Width * r.Height < 20000)
+            {
+                FillRound(g, color, r, radius);
+                return;
+            }
+            var mode = g.SmoothingMode;
+            float k = d / 2;
+            using (var b = new SolidBrush(color))
+            {
+                // Overlapping by a pixel: the same opaque colour, so no seams where the parts meet.
+                g.SmoothingMode = SmoothingMode.None;
+                g.FillRectangle(b, r.X + k - 1, r.Y, r.Width - d + 2, r.Height);
+                g.FillRectangle(b, r.X, r.Y + k - 1, r.Width, r.Height - d + 2);
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.FillPie(b, r.X, r.Y, d, d, 180, 90);
+                g.FillPie(b, r.Right - d, r.Y, d, d, 270, 90);
+                g.FillPie(b, r.Right - d, r.Bottom - d, d, d, 0, 90);
+                g.FillPie(b, r.X, r.Bottom - d, d, d, 90, 90);
+            }
+            g.SmoothingMode = mode;
+        }
+
         public static void DrawRound(Graphics g, Color color, RectangleF r, float radius)
         {
             using (var path = RoundRect(r, radius))
             using (var pen = new Pen(color))
                 g.DrawPath(pen, path);
+        }
+
+        /// <summary>Round corners for a small window of its own (Windows 11; older ones leave it as it is).</summary>
+        public static void RoundCorners(IntPtr hwnd)
+        {
+            int round = 2;   // DWMWCP_ROUND
+            try { DwmSetWindowAttribute(hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, ref round, 4); }
+            catch { }
         }
 
         [DllImport("dwmapi.dll")]

@@ -6,7 +6,7 @@ namespace Lighter
     enum SourceKind { Registry, StartupFolder, Task, Service, Packaged }
 
     /// <summary>Registry places beyond Run/RunOnce (see <see cref="ExtraLocations"/>).</summary>
-    enum Special { None, Winlogon, Ifeo, ActiveSetup, BootExecute, AppInit }
+    enum Special { None, Winlogon, Ifeo, ActiveSetup, BootExecute, AppInit, UserLoad, LogonScript }
 
     /// <summary>Task Scheduler trigger types of a task; Unknown = the task definition could not be read.</summary>
     [Flags]
@@ -15,7 +15,7 @@ namespace Lighter
         Unknown = 0, Logon = 1, Boot = 2, Schedule = 4, Idle = 8, Event = 16, Session = 32, Registration = 64,
     }
 
-    class AutorunItem : IRowInfo
+    class AutorunItem : IRowInfo, IIconRow, ISwitchRow
     {
         public SourceKind Kind;
         public string Name = "";
@@ -38,6 +38,15 @@ namespace Lighter
         public bool AlwaysShow;
         public string DefaultValue;
 
+        /// <summary>When it was turned off, as Windows recorded it.</summary>
+        public DateTime? DisabledSince;
+        /// <summary>When Lighter met it first; null: it was there before.</summary>
+        public DateTime? FirstSeen;
+        /// <summary>What it cost at the last sign-in; null: Windows did not measure it.</summary>
+        public Impact Impact;
+
+        public bool IsNew { get { return FirstSeen.HasValue && (DateTime.Now - FirstSeen.Value).TotalDays < Seen.Days; } }
+
         // Registry / startup folder
         public UserProfile User;     // whose HKCU / Startup folder; null = all users (HKLM, common folder)
         public string RegPath;
@@ -49,7 +58,14 @@ namespace Lighter
         public bool Once;            // RunOnce: runs one time, cannot be disabled
         public bool CommonFolder;    // all-users startup folder
 
+        /// <summary>A Store app's picture, when its program has no icon of its own.</summary>
+        public string LogoPath;
+
         // Scheduler / services
+        /// <summary>Whose %LOCALAPPDATA% and the like a task's command means; null: the system's.</summary>
+        public UserProfile RunsFor;
+        /// <summary>The task keeps its user's password: Windows gives it to nobody, so a copy goes without it.</summary>
+        public bool KeepsPassword;
         public string TaskPath;
         public string TaskFolder;
         public TaskTriggers Triggers;
@@ -74,8 +90,10 @@ namespace Lighter
             {
                 if (Kind == SourceKind.Service)
                     return !Enabled ? L.T("Отключена", "Disabled")
-                        : Delayed ? L.T("Автоматически (отложенный)", "Automatic (delayed)") : L.T("Автоматически", "Automatic");
-                if (Once) return L.T("Однократно", "Run once");
+                        : Delayed ? L.T("С задержкой", "Delayed") : L.T("Сразу", "At once");
+                if (Once) return L.T("Один раз", "Once");
+                if (Special == Special.Winlogon || Special == Special.BootExecute || Special == Special.Ifeo || Special == Special.UserLoad || Special == Special.LogonScript || !CanToggle && Kind == SourceKind.Registry)
+                    return L.T("Всегда", "Always");
                 if (Kind == SourceKind.Packaged && !CanToggle)
                     return Enabled ? L.T("Включено политикой", "Enabled by policy") : L.T("Отключено политикой", "Disabled by policy");
                 return Enabled ? L.T("Включено", "Enabled") : L.T("Отключено", "Disabled");
@@ -104,6 +122,15 @@ namespace Lighter
                             + (PerUser ? L.T(" · для каждого пользователя", " · per user") : "") + state;
                 }
             }
+        }
+
+        /// <summary>What starts a scheduled task.</summary>
+        public string TriggersText { get { return TriggerText(Triggers); } }
+
+        /// <summary>Whether a service works right now ("" when that is not known).</summary>
+        public string RunningText
+        {
+            get { return !Running.HasValue ? "" : Running.Value ? L.T("Работает", "Running") : L.T("Остановлена", "Stopped"); }
         }
 
         static string TriggerText(TaskTriggers t)
@@ -149,7 +176,17 @@ namespace Lighter
             get
             {
                 return string.Join("|", (int)Kind, (int)Special, User != null ? User.Sid : "", Wow32 ? "32" : "",
-                    RegPath, ApprovedName, FilePath, TaskPath, ServiceName, PackageFamily, TaskId, Name);
+                    RegPath, ApprovedName, FilePath, TaskPath, ServiceName, PackageFamily, TaskId, Name, Special == Special.BootExecute ? Command : "");
+            }
+        }
+
+        /// <summary>The entry for <see cref="Seen"/>: nothing in it depends on the language or on a new version of the program.</summary>
+        public string SeenKey
+        {
+            get
+            {
+                return string.Join("|", Kind, Special, User != null ? User.Sid : "", Wow32 ? "32" : "", RegPath, ApprovedName, FilePath, TaskPath, ServiceName,
+                    PackageFamily, TaskId, Special == Special.BootExecute ? Command : "").Replace('\r', ' ').Replace('\n', ' ').Replace('\t', ' ');
             }
         }
 
@@ -167,7 +204,7 @@ namespace Lighter
                     case SigState.Signed: return Sig.Signer;
                     case SigState.Invalid: return L.T("Подпись недействительна", "Invalid signature") + company;
                     case SigState.Unsigned: return L.T("Нет подписи", "Not signed") + company;
-                    default: return Publisher;
+                    default: return FileExists ? Publisher : L.T("Файл не найден", "File not found");
                 }
             }
         }
@@ -185,14 +222,20 @@ namespace Lighter
 
         public string IconPath
         {
-            get { return FileExists ? ExePath : null; }
+            get { return FileExists ? LogoPath ?? ExePath : null; }
         }
 
-        public int Dot
+        /// <summary>Before the publisher: red — the file is missing, amber — no valid signature.</summary>
+        public int Dot { get { return !FileExists ? 3 : Unsigned ? 5 : 0; } }
+
+        /// <summary>Drawn when the program has no icon of its own.</summary>
+        public string Sign
         {
-            // gray: off, red: file missing, amber: no valid signature, green: fine
-            get { return !Enabled ? 2 : (!FileExists ? 3 : (Unsigned ? 5 : 1)); }
+            get { return Kind == SourceKind.Task ? "@clock" : Kind == SourceKind.Service ? "@settings" : Kind == SourceKind.Packaged ? "@apps" : "@window"; }
         }
+
+        public bool SwitchOn { get { return Enabled; } }
+        public bool SwitchShown { get { return CanToggle; } }
 
         /// <summary>The file to show in Explorer: the shortcut itself for startup-folder entries.</summary>
         public string OpenPath
@@ -220,6 +263,7 @@ namespace Lighter
                     using (var root = HiveRoot.Open(it.User, true))
                         StartupApproved.Set(root.Key, it.ApprovedSub, it.ApprovedName, enabled);
                     it.Enabled = enabled;
+                    it.DisabledSince = enabled ? (DateTime?)null : DateTime.Now;
                     break;
                 case SourceKind.Task:
                     TaskSchedulerSource.SetEnabled(it.TaskPath, enabled);
